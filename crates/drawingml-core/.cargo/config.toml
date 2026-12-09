@@ -1,0 +1,4 @@
+# Increase test thread stack size due to large DrawingML spec types
+# These types mirror ECMA-376 spec and contain deeply nested Options
+[env]
+RUST_MIN_STACK = "8388608"  # 8MB stack for tests

@@ -9,6 +9,7 @@ mod greet;
 mod info;
 mod init;
 mod packages;
+mod pptx;
 mod query;
 mod terminal;
 #[cfg(feature = "self-update")]
@@ -38,12 +39,20 @@ thread_local! {
 
 /// The parsed command line arguments.
 static ARGS: LazyLock<CliArguments> = LazyLock::new(|| {
-    CliArguments::try_parse().unwrap_or_else(|error| {
+    let mut args = CliArguments::try_parse().unwrap_or_else(|error| {
         if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
             crate::greet::greet();
         }
+        // `typst pptx` gives exit code 2 a meaning (content loss), so its
+        // usage errors exit 1 instead of clap's 2.
+        if error.exit_code() == 2 && crate::pptx::invoked() {
+            let _ = error.print();
+            std::process::exit(1);
+        }
         error.exit();
-    })
+    });
+    crate::pptx::prepare(&mut args.command);
+    args
 });
 
 /// Entry point.
@@ -74,6 +83,7 @@ fn dispatch() -> HintedStrResult<()> {
         Command::Query(command) => crate::query::query(command)?,
         Command::Eval(command) => crate::eval::eval(command)?,
         Command::Fonts(command) => crate::fonts::fonts(command),
+        Command::Pptx(command) => crate::pptx::pptx(command)?,
         Command::Update(command) => crate::update::update(command)?,
         Command::Completions(command) => crate::completions::completions(command),
         Command::Info(command) => crate::info::info(command)?,
@@ -84,6 +94,11 @@ fn dispatch() -> HintedStrResult<()> {
 /// Ensure a failure exit code.
 fn set_failed() {
     EXIT.with(|cell| cell.set(ExitCode::FAILURE));
+}
+
+/// Set a specific exit code.
+fn set_exit_code(code: u8) {
+    EXIT.with(|cell| cell.set(ExitCode::from(code)));
 }
 
 /// Print an application-level error (independent from a source file).
@@ -138,6 +153,12 @@ mod update {
     use crate::args::UpdateCommand;
 
     pub fn update(_: &UpdateCommand) -> StrResult<()> {
+        // Builds distributed outside of Typst's own releases can say where
+        // their updates come from instead. Set `TYPST_UPDATE_HINT` at build
+        // time, e.g. "download a newer build from <url>".
+        if let Some(hint) = option_env!("TYPST_UPDATE_HINT") {
+            bail!("self-updating is not enabled for this executable, {hint}");
+        }
         bail!(
             "self-updating is not enabled for this executable, \
              please update with the package manager or mechanism \

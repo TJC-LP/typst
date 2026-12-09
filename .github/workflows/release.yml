@@ -9,6 +9,9 @@ on:
 jobs:
   build-binaries:
     name: Build ${{ matrix.target }} binary
+    # Typst's own releases only: a fork builds its releases with its own
+    # workflow, so its builds don't update themselves to Typst's.
+    if: github.repository == 'typst/typst'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -91,6 +94,7 @@ jobs:
 
   build-docs:
     name: Build documentation (PDF)
+    if: github.repository == 'typst/typst'
     runs-on: ubuntu-latest
     permissions:
       contents: write

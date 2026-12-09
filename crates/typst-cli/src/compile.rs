@@ -55,7 +55,7 @@ pub struct CompileConfig {
     pub watching: bool,
     /// Path to input Typst file or stdin.
     pub input: Input,
-    /// Path to output file (PDF, PNG, SVG, or HTML).
+    /// Path to output file (PDF, PNG, SVG, PPTX, or HTML).
     pub output: Output,
     /// The format of the output file.
     pub output_format: OutputFormat,
@@ -78,8 +78,9 @@ pub struct CompileConfig {
     pub deps: Option<Output>,
     /// The format to use for dependencies.
     pub deps_format: DepsFormat,
-    /// The PPI (pixels per inch) to use for PNG export.
-    pub ppi: f64,
+    /// The PPI (pixels per inch) to use for PNG export and for pictures in
+    /// PPTX export.
+    pub ppi: Option<f64>,
     /// The export cache for images, used for caching output files in `typst
     /// watch` sessions with images.
     pub export_cache: ExportCache,
@@ -115,6 +116,7 @@ impl CompileConfig {
                 Some(ext) if ext.eq_ignore_ascii_case("pdf") => OutputFormat::Pdf,
                 Some(ext) if ext.eq_ignore_ascii_case("png") => OutputFormat::Png,
                 Some(ext) if ext.eq_ignore_ascii_case("svg") => OutputFormat::Svg,
+                Some(ext) if crate::pptx::is_extension(ext) => OutputFormat::Pptx,
                 Some(ext) if ext.eq_ignore_ascii_case("html") => OutputFormat::Html,
                 _ => bail!(
                     "could not infer output format for path {}.\n\
@@ -135,6 +137,7 @@ impl CompileConfig {
                     OutputFormat::Pdf => "pdf",
                     OutputFormat::Png => "png",
                     OutputFormat::Svg => "svg",
+                    OutputFormat::Pptx => "pptx",
                     OutputFormat::Html => "html",
                     OutputFormat::Bundle => "",
                 },
@@ -175,6 +178,13 @@ impl CompileConfig {
                     }
                 }
             }
+        }
+
+        if output_format == OutputFormat::Pptx && pages.is_some() {
+            warnings.push(
+                "`--pages` is ignored when exporting to PPTX, all pages are exported"
+                    .into(),
+            );
         }
 
         let pdf_standards = PdfStandards::new(
@@ -324,6 +334,18 @@ fn compile_and_export(
             let result = output.and_then(|document| export_paged(&document, config));
             Warned { output: result, warnings }
         }
+        OutputFormat::Pptx => {
+            let Warned { output, mut warnings } = typst::compile::<PagedDocument>(world);
+            let result = match output {
+                Ok(document) => {
+                    let exported = crate::pptx::export_paged(&document, config);
+                    warnings.extend(exported.warnings);
+                    exported.output
+                }
+                Err(errors) => Err(errors),
+            };
+            Warned { output: result, warnings }
+        }
         OutputFormat::Html => {
             let Warned { output, warnings } = typst::compile::<HtmlDocument>(world);
             let result = output.and_then(|document| export_html(&document, config));
@@ -371,7 +393,7 @@ fn export_paged(
         OutputFormat::Svg => {
             export_image(document, config, ImageExportFormat::Svg).at(Span::detached())
         }
-        OutputFormat::Html | OutputFormat::Bundle => unreachable!(),
+        OutputFormat::Pptx | OutputFormat::Html | OutputFormat::Bundle => unreachable!(),
     }
 }
 
@@ -632,7 +654,7 @@ fn svg_options(config: &CompileConfig) -> SvgOptions {
 /// Creates options for PNG export.
 fn png_options(config: &CompileConfig) -> RenderOptions {
     RenderOptions {
-        pixel_per_pt: Scalar::new(config.ppi / 72.0),
+        pixel_per_pt: Scalar::new(config.ppi.unwrap_or(144.0) / 72.0),
         render_bleed: false,
     }
 }

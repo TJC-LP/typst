@@ -37,6 +37,15 @@ jobs:
             bits: 32
     runs-on: ${{ matrix.os }}
     steps:
+      # With the PowerPoint crates the workspace's test build fills the
+      # Linux runner's disk, so remove preinstalled toolchains Typst doesn't
+      # use (.NET, Android SDK, GHC, CodeQL) first.
+      - if: startsWith(matrix.os, 'ubuntu-')
+        name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - if: matrix.bits == 32
         run: echo 'CARGO_BUILD_TARGET=i686-unknown-linux-gnu' >> $GITHUB_ENV
 
@@ -144,3 +153,43 @@ jobs:
           toolchain: nightly-2025-10-28
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
       - run: cargo miri test -p typst-library test_miri
+
+  core-guard:
+    name: Check changes to upstream Typst's files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - run: bash .github/core-guard/check.sh
+
+  # The PowerPoint export's integration tests and fixture decks: the Rust
+  # tests (crates/typst-pptx/tests), then every fixture exported twice with
+  # the CLI (byte-identical) and validated against the Office 2019 schema
+  # with the Open XML SDK (tools/pptx-validate). A schema error is what makes
+  # PowerPoint offer to repair a file: fix the writer, never the fixture.
+  pptx:
+    name: PowerPoint export
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0 # 1.98.0
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: pptx
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - run: cargo test -p typst-pptx --no-fail-fast
+      - run: cargo build -p typst-cli
+      - run: tools/pptx-validate/export-fixtures.sh target/debug/typst target/pptx-fixtures
+      - run: dotnet build tools/pptx-validate -c Release
+      - run: dotnet run --project tools/pptx-validate -c Release --no-build -- target/pptx-fixtures/*.pptx
+      - name: Upload the fixture decks
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pptx-fixtures
+          path: target/pptx-fixtures
+          retention-days: 7

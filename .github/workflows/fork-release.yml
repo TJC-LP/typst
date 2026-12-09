@@ -1,0 +1,235 @@
+# Builds this fork's own releases. Upstream's release.yml and
+# docker-image.yml run only in typst/typst, so they do nothing here.
+#
+# A release is a pushed tag `v<version>-<label>.<n>`: <version> is the
+# workspace version in Cargo.toml, <label> is RELEASE_LABEL below and <n>
+# counts this fork's releases of that version (with the label "fork":
+# v0.15.1-fork.1). The binaries report the tag's version in
+# `typst --version`, as "typst 0.15.1-fork.1 (<commit>)", so an installer
+# can check what it got.
+# Any other tag starts this workflow but builds nothing.
+#
+# The builds leave out the `self-update` feature, so `typst update` can't
+# replace a fork build with upstream Typst's release. It refuses and says
+# where this fork's releases are (TYPST_UPDATE_HINT).
+#
+# A release is published only after the PowerPoint export tests (cargo test
+# for typst-pptx, pptx-parser-core, drawingml-charts and typst-cli's smoke
+# tests) and both builds pass.
+#
+# Run by hand (workflow_dispatch), it runs the tests, builds and checks both binaries with
+# the version "<version>-<label>.dryrun" and publishes nothing.
+
+name: Fork release
+on:
+  push:
+    tags: ["v*-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The label in this fork's release tags and version strings. Set per fork.
+  RELEASE_LABEL: fork
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Read the release version
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.version.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Match the tag against the workspace version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_LABEL" =~ ^[0-9A-Za-z-]+$ ]]; then
+            echo "::error::RELEASE_LABEL must be letters, digits and hyphens, not '$RELEASE_LABEL'"
+            exit 1
+          fi
+          workspace=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)".*/\1/p' Cargo.toml)
+          if [[ ! "$workspace" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml's [workspace.package] version is '$workspace', not X.Y.Z"
+            exit 1
+          fi
+          build=false publish=false version=""
+          if [ "$EVENT" = workflow_dispatch ]; then
+            build=true
+            version="$workspace-$RELEASE_LABEL.dryrun"
+          elif [ "$REF_TYPE" = tag ] &&
+            [[ "$REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-${RELEASE_LABEL}\.(0|[1-9][0-9]*)$ ]]; then
+            if [ "${BASH_REMATCH[1]}" != "$workspace" ]; then
+              echo "::error::tag $REF_NAME names version ${BASH_REMATCH[1]}, but this commit's workspace version is $workspace"
+              exit 1
+            fi
+            build=true publish=true
+            version="${REF_NAME#v}"
+          else
+            echo "$REF_NAME isn't a release tag of this fork (v$workspace-$RELEASE_LABEL.<n>): nothing to build."
+          fi
+          echo "build=$build publish=$publish version=$version"
+          {
+            echo "build=$build"
+            echo "publish=$publish"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test the PowerPoint export
+    needs: [version]
+    if: needs.version.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # The PowerPoint crates' test build can fill the runner's disk, as in
+      # ci.yml, so remove preinstalled toolchains Typst doesn't use first.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0 # 1.98.0
+
+      # The PowerPoint exporter and the crates it reads charts and templates
+      # with, plus typst-cli's smoke tests (the CLI end to end).
+      - name: Test
+        run: cargo test --locked --no-fail-fast -p typst-pptx -p pptx-parser-core -p drawingml-charts -p typst-cli
+
+  build-linux:
+    name: Build linux-x86_64 (Debian 12, glibc)
+    needs: [version]
+    if: needs.version.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    # Debian 12 (glibc 2.36): the binary runs on bookworm-based images, and a
+    # runner-image move can't raise the glibc it links. OpenSSL is vendored,
+    # so glibc is the only system library it needs.
+    container: rust:1.98.0-bookworm
+    env:
+      TYPST_VERSION: ${{ needs.version.outputs.version }}
+      TYPST_COMMIT_SHA: ${{ github.sha }}
+      TYPST_UPDATE_HINT: download a newer build from ${{ github.server_url }}/${{ github.repository }}/releases
+      ASSET: typst-linux-x86_64
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Build
+        run: cargo build -p typst-cli --release --locked --features vendor-openssl
+
+      - name: Check the binary
+        run: bash .github/fork-release/check-binary.sh target/release/typst
+
+      - name: Package
+        run: bash .github/fork-release/package.sh target/release/typst "$ASSET"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macos-aarch64
+    needs: [version]
+    if: needs.version.outputs.build == 'true'
+    runs-on: macos-26
+    env:
+      TYPST_VERSION: ${{ needs.version.outputs.version }}
+      TYPST_COMMIT_SHA: ${{ github.sha }}
+      TYPST_UPDATE_HINT: download a newer build from ${{ github.server_url }}/${{ github.repository }}/releases
+      ASSET: typst-macos-aarch64
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0 # 1.98.0
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build
+        run: cargo build -p typst-cli --release --locked --target aarch64-apple-darwin
+
+      - name: Check the binary
+        run: bash .github/fork-release/check-binary.sh target/aarch64-apple-darwin/release/typst
+
+      - name: Package
+        run: bash .github/fork-release/package.sh target/aarch64-apple-darwin/release/typst "$ASSET"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    # Publishes only once the tests and both builds have passed.
+    needs: [version, test, build-linux, build-macos]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: artifacts
+          pattern: typst-*
+          merge-multiple: true
+
+      - name: Write sha256sums.txt and the notes
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls typst-linux-x86_64.tar.gz typst-macos-aarch64.tar.gz
+          sha256sum ./*.tar.gz | sed 's|\./||' > sha256sums.txt
+          cat sha256sums.txt
+          {
+            echo "Typst $VERSION, built from $GITHUB_SHA."
+            echo
+            echo "- \`typst-linux-x86_64.tar.gz\`: x86_64 Linux, glibc 2.36 or newer (Debian 12)"
+            echo "- \`typst-macos-aarch64.tar.gz\`: Apple silicon macOS"
+            echo
+            echo "Each archive holds \`typst\`, \`LICENSE\` and \`NOTICE\`. \`typst --version\` prints \`typst $VERSION (${GITHUB_SHA:0:8})\`."
+            echo "\`typst update\` is disabled in these builds; download a newer release instead."
+            echo
+            echo '```'
+            cat sha256sums.txt
+            echo '```'
+          } > ../notes.md
+
+      # Never replaces a release's files: a pinned sha256 must keep matching.
+      # Not marked latest, so nothing that downloads this repository's latest
+      # release picks a fork build up by accident.
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $TAG exists already; tag a new <n> instead of replacing its files"
+            exit 1
+          fi
+          gh release create "$TAG" \
+            artifacts/typst-linux-x86_64.tar.gz \
+            artifacts/typst-macos-aarch64.tar.gz \
+            artifacts/sha256sums.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file notes.md \
+            --latest=false
