@@ -1,0 +1,191 @@
+//! Text in the deck: run styles, escaped and special characters, quotes
+//! and hyperlinks, each as typst set it.
+
+mod support;
+
+use support::{deck_fixture, deck_str, elements, paragraphs, shape_with, texts};
+
+/// The run (`a:r`) whose text is `text`, on slide 1 of `xml`.
+fn run(xml: &str, text: &str) -> String {
+    elements(xml, "a:r")
+        .into_iter()
+        .find(|r| texts(r) == text)
+        .unwrap_or_else(|| panic!("no run {text:?} in {xml}"))
+}
+
+/// The runs that make up `text`, which typst may set as several.
+fn runs_of(xml: &str, text: &str) -> Vec<String> {
+    let runs = elements(xml, "a:r");
+    let found: Vec<String> = runs
+        .into_iter()
+        .filter(|r| !texts(r).is_empty() && text.contains(&texts(r)))
+        .collect();
+    assert!(!found.is_empty(), "no runs of {text:?} in {xml}");
+    found
+}
+
+#[test]
+fn colours_in_every_form() {
+    let slide = deck_fixture("flow/styles.typ").slide(1);
+    assert!(run(&slide, "Hex red").contains(r#"<a:srgbClr val="FF0000"/>"#));
+    assert!(run(&slide, "Rgb green").contains(r#"<a:srgbClr val="008000"/>"#));
+    // Typst's `blue` is #0074D9.
+    assert!(run(&slide, "Named blue").contains(r#"<a:srgbClr val="0074D9"/>"#));
+    let grey = run(&slide, "Luma grey");
+    assert!(grey.contains(r#"<a:srgbClr val="808080"/>"#), "{grey}");
+}
+
+#[test]
+fn font_families_and_sizes() {
+    let slide = deck_fixture("flow/styles.typ").slide(1);
+    assert!(run(&slide, "Mono family").contains(r#"typeface="DejaVu Sans Mono""#));
+    assert!(run(&slide, "Modern family").contains(r#"typeface="NewComputerModern"#));
+    assert!(run(&slide, "Big text").contains(r#"sz="2400""#));
+    assert!(run(&slide, "Small text").contains(r#"sz="800""#));
+}
+
+#[test]
+fn weight_style_underline_and_strike() {
+    let slide = deck_fixture("flow/styles.typ").slide(1);
+    assert!(run(&slide, "Underlined").contains(r#"u="sng""#));
+    assert!(run(&slide, "Struck").contains(r#"strike="sngStrike""#));
+    assert!(run(&slide, "Bold").contains(r#"b="1""#));
+    assert!(run(&slide, "Italic").contains(r#"i="1""#));
+    let both = run(&slide, "Bold italic");
+    assert!(both.contains(r#"b="1""#) && both.contains(r#"i="1""#), "{both}");
+    let struck_bold = run(&slide, "Struck bold");
+    assert!(
+        struck_bold.contains(r#"b="1""#) && struck_bold.contains(r#"strike="sngStrike""#),
+        "{struck_bold}"
+    );
+    let blue = run(&slide, "Blue underlined");
+    assert!(blue.contains(r#"u="sng""#) && blue.contains("0070C0"), "{blue}");
+}
+
+/// Bold segments in a paragraph are bold runs; the plain text between them
+/// stays plain, and the paragraph stays one paragraph.
+#[test]
+fn bold_segments_inside_a_paragraph() {
+    let slide = deck_fixture("flow/styles.typ").slide(1);
+    let para = "A paragraph with several bold segments in the middle of plain text.";
+    assert!(paragraphs(&slide).iter().any(|p| p == para), "{:?}", paragraphs(&slide));
+    for bold in ["several", "segments", "of"] {
+        let runs = elements(&slide, "a:r");
+        let found =
+            runs.iter().any(|r| texts(r).trim() == bold && r.contains(r#"b="1""#));
+        assert!(found, "{bold} is a bold run");
+    }
+    for plain in runs_of(&slide, " in the middle ") {
+        assert!(!plain.contains(r#"b="1""#), "{plain}");
+    }
+    // A bullet with a bold word: the bullet's paragraph, one bold run.
+    let bullet = shape_with(&slide, "A bullet with");
+    assert!(bullet.contains("<a:buChar") || bullet.contains("<a:buAutoNum"), "{bullet}");
+    assert!(
+        elements(&bullet, "a:r")
+            .iter()
+            .any(|r| texts(r) == "bold" && r.contains(r#"b="1""#))
+    );
+}
+
+#[test]
+fn escaped_and_special_characters_are_literal() {
+    let deck = deck_fixture("flow/escapes.typ");
+    let text = deck.all_text();
+    for literal in [
+        "Price $100 # 1",
+        "Costs $5 & more: * _ [x] \\ and <tags> & \u{201C}quotes\u{201D}.",
+        "Item with $9.99",
+        "Item with a < b > c",
+        "Styled $42",
+        "$1,000",
+        "A & B",
+    ] {
+        assert!(text.contains(literal), "{literal:?} in\n{text}");
+    }
+    // Escaped in the XML, never raw.
+    let slide = deck.slide(1);
+    assert!(slide.contains("&lt;tags&gt; &amp;"), "{slide}");
+}
+
+#[test]
+fn typographic_quotes_as_typst_drew_them() {
+    let text = deck_fixture("flow/smart_quotes.typ").all_text();
+    for expected in [
+        "\u{201C}Double quoted\u{201D} and \u{2018}single quoted\u{2019} text, it\u{2019}s here.",
+        "\u{201C}Cell quote\u{201D}",
+        "\"Straight quotes\" stay 'straight'.",
+        "«Guillemets» here.",
+    ] {
+        assert!(text.contains(expected), "{expected:?} in\n{text}");
+    }
+}
+
+/// Each authored link is written once, with its own target, and no link
+/// text is duplicated.
+#[test]
+fn hyperlinks_once_each() {
+    let deck = deck_fixture("flow/links.typ");
+    let slide = deck.slide(1);
+    let rels = deck.slide_rels(1);
+    for target in [
+        "https://example.com/docs",
+        "https://example.com/guide",
+        "https://example.com/other",
+        "https://example.com/?q=Tom &amp; Jerry",
+    ] {
+        assert_eq!(
+            rels.matches(&format!("Target=\"{target}\"")).count(),
+            1,
+            "{target}: {rels}"
+        );
+    }
+    assert_eq!(rels.matches(r#"TargetMode="External""#).count(), 4, "{rels}");
+    assert_eq!(slide.matches("<a:hlinkClick").count(), 4, "{slide}");
+    let text = deck.all_text();
+    assert_eq!(text.matches("Read the docs").count(), 1, "{text}");
+    assert_eq!(text.matches("the guide").count(), 2, "{text}");
+    assert!(text.contains("Before the link the guide after the link."), "{text}");
+}
+
+/// A long paragraph stays one paragraph in a box as wide as typst set it,
+/// which `PowerPoint` wraps; every text box has a positive size.
+#[test]
+fn a_wrapping_paragraph_is_one_paragraph() {
+    let words = "word ".repeat(120);
+    let deck = deck_str(&format!(
+        "#set page(width: 960pt, height: 540pt, margin: 36pt)\n{words}\n"
+    ));
+    let slide = deck.slide(1);
+    let shape = shape_with(&slide, "word word");
+    assert_eq!(paragraphs(&shape).len(), 1, "{shape}");
+    assert!(!shape.contains("<a:br"), "{shape}");
+    let (_, _, w, h) = support::frame_pt(&shape);
+    assert!(w > 850.0 && h > 0.0, "{w} × {h}");
+    for shape in support::shapes(&slide) {
+        let (_, _, w, h) = support::frame_pt(&shape);
+        assert!(w > 0.0 && h > 0.0, "{shape}");
+    }
+}
+
+#[test]
+fn text_at_the_page_edge_keeps_its_box_on_the_slide() {
+    // Text typst set at the page's very left and top (no margin): the text
+    // box drops its inset on those sides, so the text lands where typst put
+    // it. Its left edge stops at the slide's; its top stays above the slide
+    // only by the font's ascent over typst's top edge (cap height).
+    let deck = deck_str(
+        "#set page(width: 960pt, height: 540pt, margin: 0pt)\n#set text(size: 24pt)\nEdge text at the corner.",
+    );
+    let slide = deck.slide(1);
+    let boxes = elements(&slide, "p:sp");
+    let edge = boxes
+        .iter()
+        .find(|b| b.contains("Edge text"))
+        .unwrap_or_else(|| panic!("{slide}"));
+    let (x, y, w, h) = support::frame_pt(edge);
+    assert!(x.abs() < 0.01, "{edge}");
+    assert!(y < 0.0 && y > -0.25 * 24.0, "{edge}");
+    assert!(x + w <= 960.0 && y + h <= 540.0, "{edge}");
+    assert!(edge.contains(r#"lIns="0""#) && edge.contains(r#"tIns="0""#), "{edge}");
+}
