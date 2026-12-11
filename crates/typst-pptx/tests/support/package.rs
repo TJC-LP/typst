@@ -15,6 +15,7 @@ const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relations
 const PKG_RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 /// What is wrong with the package; empty when nothing is.
 pub fn problems(bytes: &[u8]) -> Vec<String> {
@@ -177,8 +178,29 @@ pub fn problems(bytes: &[u8]) -> Vec<String> {
         }
         let doc = roxmltree::Document::parse(text).unwrap();
         let mut ids = HashSet::new();
+        // A shape in `mc:AlternateContent` (an equation's) is one shape:
+        // its fallback repeats the id its choice has, as `PowerPoint` writes
+        // it, and only that one.
+
+        let choice_ids = |fallback: roxmltree::Node| -> Vec<String> {
+            fallback
+                .parent()
+                .into_iter()
+                .flat_map(|alternate| alternate.children())
+                .filter(|c| c.has_tag_name((MC, "Choice")))
+                .flat_map(|choice| choice.descendants())
+                .filter(|n| n.has_tag_name((P, "cNvPr")))
+                .filter_map(|n| n.attribute("id").map(str::to_string))
+                .collect()
+        };
         for node in doc.descendants().filter(|n| n.has_tag_name((P, "cNvPr"))) {
             let id = node.attribute("id").unwrap_or("");
+            if let Some(fallback) =
+                node.ancestors().find(|a| a.has_tag_name((MC, "Fallback")))
+                && choice_ids(fallback).iter().any(|c| c == id)
+            {
+                continue;
+            }
             if !ids.insert(id) {
                 problems.push(format!("{name}: the shape id {id} is used twice"));
             }

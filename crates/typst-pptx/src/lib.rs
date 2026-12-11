@@ -114,6 +114,7 @@ mod chart;
 mod deck;
 mod direct;
 mod fit;
+mod math;
 mod media;
 mod notes;
 mod number;

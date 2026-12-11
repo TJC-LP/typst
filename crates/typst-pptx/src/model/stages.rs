@@ -912,6 +912,10 @@ pub struct DeckTextBox {
     /// frame on the slide with a smaller inset on that side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insets: Option<crate::model::CellMargins>,
+    /// What readers without Office Math show instead of the box, when its
+    /// text is an equation: a picture of the equation as typst drew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Box<DeckItem>>,
 }
 
 const fn default_true() -> bool {
@@ -949,6 +953,7 @@ impl DeckTextBox {
             autostyle,
             autofit,
             insets: None,
+            fallback: None,
         }
     }
 }
@@ -1047,6 +1052,15 @@ fn validate_deck_item(
     match item {
         DeckItem::TextBox(textbox) => {
             push_rect(stage, &format!("{path}.bounds"), textbox.bounds, diagnostics);
+            if let Some(fallback) = &textbox.fallback {
+                validate_deck_item(
+                    stage,
+                    &format!("{path}.fallback"),
+                    fallback,
+                    asset_handles,
+                    diagnostics,
+                );
+            }
         }
         DeckItem::Picture { asset, bounds, .. } | DeckItem::Chart { asset, bounds } => {
             push_rect(stage, &format!("{path}.bounds"), *bounds, diagnostics);

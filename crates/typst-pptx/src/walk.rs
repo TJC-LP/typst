@@ -12,6 +12,9 @@
 //! paragraph nested in one at the start of its first line whose text is one
 //! or two characters with no letter or digit.
 //!
+//! An equation's tags hold its content: what it draws becomes one run of
+//! `PowerPoint` math built from that content (see `Walker::equation_end`).
+//!
 //! A table's tags say where each of its cells starts and what it spans; its
 //! columns and rows follow from where the cells start, and its strokes from
 //! the lines it drew along their edges (see `Walker::table`). A chart's
@@ -22,11 +25,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use typst::foundations::{Content, Smart};
+use typst::foundations::{Content, Packed, Smart};
 use typst::introspection::{Introspector, Location, Tag};
 use typst::layout::{
-    Frame, FrameItem, HAlignment, Length, PlaceElem, Point, Rel, Sides, Sizing,
-    TrackSizings, Transform, VAlignment,
+    Frame, FrameItem, GroupItem, HAlignment, Length, PlaceElem, Point, Rel, Sides,
+    Sizing, TrackSizings, Transform, VAlignment,
 };
 use typst::math::EquationElem;
 use typst::model::{
@@ -35,17 +38,20 @@ use typst::model::{
 };
 use typst::pdf::{PdfMarkerTag, PdfMarkerTagKind, TableCellKind};
 use typst::text::{
-    HighlightElem, OverlineElem, StrikeElem, SubElem, SuperElem, TextItem, UnderlineElem,
+    FontFlags, HighlightElem, OverlineElem, StrikeElem, SubElem, SuperElem, TextItem,
+    UnderlineElem,
 };
 use typst::visualize::{Geometry, Image, ImageKind, Shape};
 use typst_layout::{Page, PagedDocument, PagedIntrospector};
 
 use crate::direct::DirectBox;
+use crate::math;
 use crate::model::{
-    BorderSide, CellBorders, DslChartSpec, LineCap, LineDash, ParaAlign, Rgb, ShapeKind,
-    VAlign,
+    BaselineShift, BorderSide, CellBorders, DslChartSpec, LineCap, LineDash, MathText,
+    MathZone, ParaAlign, Rgb, ShapeKind, VAlign,
 };
 use crate::number;
+use crate::output::ooxml::lower::MATH_FONT;
 use crate::output::ooxml::serialize::is_xml_char;
 use crate::raster;
 use crate::report::{Issue, IssueKind};
@@ -133,6 +139,9 @@ pub(crate) struct PageRead {
     pub text_boxes: Vec<DirectBox>,
     /// The page's speaker notes (see `crate::notes`).
     pub notes: Option<String>,
+    /// Pictures of display equations as typst drew them, for readers
+    /// without Office Math: where each is, and its PNG.
+    pub equation_pictures: Vec<(Rect, Vec<u8>)>,
     pub issues: Vec<Issue>,
 }
 
@@ -291,6 +300,13 @@ pub(crate) struct Run {
     pub exact: bool,
     /// Part of an equation.
     pub math: bool,
+    /// A whole equation as `PowerPoint` math (see [`crate::math`]): the run
+    /// stands for all the glyphs typst drew for it, and its text is the
+    /// equation's linear form.
+    pub omml: Option<MathZone>,
+    /// For a display equation's run: its picture, as typst drew it, an index
+    /// into the page's `equation_pictures`.
+    pub picture: Option<usize>,
     /// The scale typst drew it at (a `scale` around it): its sizes are the
     /// text's own times this.
     pub scale: f64,
@@ -430,6 +446,8 @@ impl TagKind {
 struct OpenTag {
     location: Location,
     kind: TagKind,
+    /// For equations: index into `Walker::equations`.
+    equation: Option<usize>,
     /// For `par`, `place`, `cell` and list item part tags: the scope they
     /// opened.
     scope: Option<usize>,
@@ -493,6 +511,7 @@ struct Scope {
 }
 
 /// One text item with its context.
+#[derive(Clone)]
 struct RawRun {
     order: usize,
     scope: usize,
@@ -642,6 +661,56 @@ struct FoundPlaceholder {
     rows_per_slide: Option<usize>,
 }
 
+/// An equation, while its tags are open: what it draws becomes one run of
+/// `PowerPoint` math ([`crate::math`]) when its content converts. Otherwise
+/// a display equation becomes a picture, and one in a line stays as its
+/// glyphs.
+struct FoundEquation {
+    page: usize,
+    /// A display equation (a block), as opposed to one in a line.
+    block: bool,
+    numbered: bool,
+    /// The equation as OMML, or why it can't be.
+    omml: Result<math::Omml, String>,
+    /// A display equation's own paragraph scope.
+    scope: Option<usize>,
+    /// Where its runs start in `Walker::runs`.
+    runs: usize,
+    /// The baseline its start tag is on: for an equation in a line, the
+    /// line's.
+    tag_y: f64,
+    /// The text it draws: each item's frame order, its glyphs' extent on
+    /// the page, whether it is in a math face, and the item where it is.
+    texts: Vec<(usize, Rect, bool, Drawn)>,
+    /// The lines it draws (fraction bars, radicals' overlines): each one's
+    /// extent, and the shape where it is, with whether it is detached.
+    shapes: Vec<(Rect, bool, Drawn)>,
+    /// The group its start tag is in, if any, and whether that group is
+    /// the line the tag is on.
+    start_group: (Option<usize>, bool),
+    /// For each text and line it draws: the groups it is in, outermost
+    /// first, and for text, its baseline.
+    placed: Vec<(Vec<OpenGroup>, Option<f64>)>,
+}
+
+/// A group being walked.
+#[derive(Clone)]
+struct OpenGroup {
+    id: usize,
+    /// The group it is in, if any.
+    parent: Option<usize>,
+    /// For a soft frame with a baseline (a line, or a piece of one), where
+    /// that baseline is on the page.
+    baseline: Option<f64>,
+    width: f64,
+    /// As wide as the frame it is in.
+    wide: bool,
+}
+
+/// A frame item where it is drawn: at a point in a frame the transform
+/// places on the page.
+type Drawn = (FrameItem, Point, Transform);
+
 #[derive(Default)]
 struct Walker {
     pixel_per_pt: f64,
@@ -680,6 +749,10 @@ struct Walker {
     /// The graphics drawn in a table, by frame order: its part, and whether
     /// a cell drew it (else the table did: a fill or a stroke).
     in_table: BTreeMap<usize, (usize, bool)>,
+    equations: Vec<FoundEquation>,
+    /// The groups being walked, outermost first.
+    groups: Vec<OpenGroup>,
+    group_ids: usize,
 }
 
 impl Walker {
@@ -698,6 +771,7 @@ impl Walker {
             charts: vec![],
             text_boxes: vec![],
             notes: None,
+            equation_pictures: vec![],
             issues: vec![],
         };
         // A page fill becomes a rectangle under everything else.
@@ -802,7 +876,24 @@ impl Walker {
                             .unwrap_or(rect);
                         self.clips.push(clip);
                     }
+                    self.group_ids += 1;
+                    let baseline = (group.frame.kind().is_soft()
+                        && group.frame.has_baseline())
+                    .then(|| {
+                        Point::with_y(group.frame.baseline()).transform(ts).y.to_pt()
+                    });
+                    let width = group.frame.width().to_pt();
+                    let around =
+                        self.groups.last().map_or(frame.width().to_pt(), |g| g.width);
+                    self.groups.push(OpenGroup {
+                        id: self.group_ids,
+                        parent: self.groups.last().map(|g| g.id),
+                        baseline,
+                        width,
+                        wide: same(width, around),
+                    });
                     self.walk(&group.frame, ts);
+                    self.groups.pop();
                     if clipped {
                         self.clips.pop();
                     }
@@ -832,7 +923,22 @@ impl Walker {
                 }
                 FrameItem::Text(_) | FrameItem::Shape(..)
                     if self.in_chart().is_some() => {}
-                FrameItem::Text(text) => self.text(text, *pos, ts),
+                FrameItem::Text(text) => {
+                    self.text(text, *pos, ts);
+                    if let Some(e) = self.in_equation() {
+                        let extent = glyph_extent(text, *pos, ts);
+                        let math =
+                            text.font.font().info().flags.contains(FontFlags::MATH);
+                        let drawn = (item.clone(), *pos, ts);
+                        self.equations[e].texts.push((self.order, extent, math, drawn));
+                        let y = pos.transform(ts).y.to_pt();
+                        self.equations[e].placed.push((self.groups.clone(), Some(y)));
+                    }
+                }
+                FrameItem::Shape(shape, span) if let Some(e) = self.in_equation() => {
+                    self.equation_shape(shape, span.is_detached(), *pos, ts);
+                    self.equations[e].placed.push((self.groups.clone(), None));
+                }
                 FrameItem::Shape(shape, span) => {
                     self.shape(shape, span.is_detached(), *pos, ts);
                 }
@@ -843,7 +949,9 @@ impl Walker {
                 FrameItem::Tag(Tag::Start(elem, _)) => {
                     self.start(elem, pos.transform(ts), items.as_slice(), ts);
                 }
-                FrameItem::Tag(Tag::End(location, ..)) => self.end(*location),
+                FrameItem::Tag(Tag::End(location, ..)) => {
+                    self.end(*location, pos.transform(ts));
+                }
                 // Links come from the link elements' tags, on their runs.
                 FrameItem::Link(..) => {}
             }
@@ -894,6 +1002,7 @@ impl Walker {
         let mut scope = None;
         let mut link_to = None;
         let mut list = None;
+        let mut equation = None;
         let in_list = self.tags.iter().any(|t| matches!(t.kind, TagKind::List(_)));
         if let Some(par) = elem.to_packed::<ParElem>() {
             kind = TagKind::Par;
@@ -934,8 +1043,10 @@ impl Walker {
         } else if let Some(link) = elem.to_packed::<LinkElem>() {
             kind = TagKind::Link;
             link_to = self.link(&link.dest);
-        } else if elem.is::<EquationElem>() {
+        } else if let Some(eq) = elem.to_packed::<EquationElem>() {
             kind = TagKind::Equation;
+            equation = Some(self.equation_start(eq, location, at));
+            scope = self.equations[equation.unwrap_or_default()].scope;
         }
 
         if let Some(chart) = label.as_deref().and_then(crate::chart::from_label) {
@@ -1115,7 +1226,14 @@ impl Walker {
             });
         }
 
-        self.tags.push(OpenTag { location, kind, scope, link: link_to, list });
+        self.tags.push(OpenTag {
+            location,
+            kind,
+            scope,
+            link: link_to,
+            list,
+            equation,
+        });
     }
 
     /// Where a link goes: its URL, or the page its destination is on, if
@@ -1133,7 +1251,7 @@ impl Walker {
         (page.get() <= self.page_count).then_some(Link::Page(page.get()))
     }
 
-    fn end(&mut self, location: Location) {
+    fn end(&mut self, location: Location, at: Point) {
         // Tags nest, but tolerate an end without a start and starts left
         // open across groups and pages: the stack is global, not per frame.
         let Some(i) = self.tags.iter().rposition(|t| t.location == location) else {
@@ -1147,7 +1265,428 @@ impl Walker {
             if let TagKind::Media(m) = tag.kind {
                 self.media_picture(m);
             }
+            if let Some(e) = tag.equation {
+                self.equation_end(e, at);
+            }
         }
+    }
+
+    /// An equation's start tag at `at`: its content as OMML, and for a
+    /// display equation, a paragraph of its own.
+    fn equation_start(
+        &mut self,
+        eq: &Packed<EquationElem>,
+        location: Location,
+        at: Point,
+    ) -> usize {
+        let none = typst::foundations::StyleChain::default();
+        let block = eq.block.get(none);
+        let numbered = eq.numbering.get_ref(none).is_some();
+        let omml = math::convert(eq);
+        // A display equation OMML can't hold becomes a picture (see
+        // `equation_end`); one in a line stays as its glyphs.
+        if let Err(why) = &omml
+            && !block
+            && self.once(IssueKind::Math, location)
+        {
+            let why = why.clone();
+            self.issue(
+                IssueKind::Math,
+                format!(
+                    "an equation in a line is exported as its glyphs, as PowerPoint text \
+                     without typst's math layout: {why}"
+                ),
+            );
+        }
+        let scope = block.then(|| self.open_scope(ScopeKind::Par, None));
+        self.equations.push(FoundEquation {
+            page: self.page,
+            block,
+            numbered,
+            omml,
+            scope,
+            runs: self.runs.len(),
+            tag_y: at.y.to_pt(),
+            texts: vec![],
+            shapes: vec![],
+            start_group: self.tag_group(at),
+            placed: vec![],
+        });
+        self.equations.len() - 1
+    }
+
+    /// The innermost open equation that becomes `PowerPoint` math or a
+    /// picture, while on the page it started on.
+    fn in_equation(&self) -> Option<usize> {
+        let e = self.tags.iter().rev().find_map(|t| t.equation)?;
+        let found = &self.equations[e];
+        ((found.omml.is_ok() || found.block) && found.page == self.page).then_some(e)
+    }
+
+    /// The group a tag at `at` is in, if any, and whether that group is
+    /// the tag's line: typst puts a line's tags on its baseline, in the
+    /// line's frame, unless it moved the line's items into the frame
+    /// around it (as it does with small frames).
+    fn tag_group(&self, at: Point) -> (Option<usize>, bool) {
+        match self.groups.last() {
+            Some(g) => (Some(g.id), g.baseline.is_some_and(|b| same(b, at.y.to_pt()))),
+            None => (None, false),
+        }
+    }
+
+    /// Whether equation `e`, in a line, is in more than one line of its
+    /// paragraph, its end tag being at `at`: whether typst's line frames
+    /// say so. Typst puts a line's tags on its baseline, in the line's
+    /// frame; but it moves the items of a small frame (a line, or a piece
+    /// of one) into the frame around it, and puts the tags at the edges of
+    /// text without a paragraph (a box's, a cell's) outside its lines.
+    /// Where it does, a line may have no frame to show it.
+    fn wraps(&self, e: usize, at: Point) -> bool {
+        let found = &self.equations[e];
+        // Both tags on one baseline: in one line.
+        if found.block || same(found.tag_y, at.y.to_pt()) {
+            return false;
+        }
+        let within = |groups: &[OpenGroup], id: Option<usize>| {
+            id.is_some_and(|id| groups.iter().any(|g| g.id == id))
+        };
+        // What it draws both in its start tag's line and outside it.
+        let (start, start_line) = found.start_group;
+        if start_line {
+            let (inside, outside): (Vec<_>, Vec<_>) =
+                found.placed.iter().partition(|(groups, _)| within(groups, start));
+            if !inside.is_empty() && !outside.is_empty() {
+                return true;
+            }
+        }
+        // Something it draws outside its end tag's line.
+        let (end, end_line) = self.tag_group(at);
+        if end_line && found.placed.iter().any(|(groups, _)| !within(groups, end)) {
+            return true;
+        }
+        // What it draws in two lines of one paragraph: frames with a
+        // baseline in the same frame, as wide as each other (typst makes
+        // each line as wide as the paragraph), on different baselines.
+        let pieces: BTreeMap<usize, &OpenGroup> = found
+            .placed
+            .iter()
+            .flat_map(|(groups, _)| groups)
+            .filter(|g| g.baseline.is_some())
+            .map(|g| (g.id, g))
+            .collect();
+        let baseline = |g: &OpenGroup| g.baseline.unwrap_or(0.0);
+        if pieces.values().any(|a| {
+            pieces.values().any(|b| {
+                a.id < b.id
+                    && a.parent == b.parent
+                    && same(a.width, b.width)
+                    && !same(baseline(a), baseline(b))
+            })
+        }) {
+            return true;
+        }
+        // Or in a line's frame (as wide as the frame it is in), and as text
+        // on the start tag's baseline outside it: in a line typst moved
+        // into the frame around it.
+        pieces
+            .values()
+            .filter(|g| g.wide && !same(baseline(g), found.tag_y))
+            .any(|line| {
+                found.placed.iter().any(|(groups, y)| {
+                    y.is_some_and(|y| same(y, found.tag_y))
+                        && !within(groups, Some(line.id))
+                        && line.parent.is_none_or(|p| within(groups, Some(p)))
+                })
+            })
+    }
+
+    /// A line an equation draws (a fraction bar, a radical's overline):
+    /// part of the equation's math, kept aside in case the equation stays
+    /// as its glyphs.
+    fn equation_shape(
+        &mut self,
+        shape: &Shape,
+        detached: bool,
+        pos: Point,
+        ts: Transform,
+    ) {
+        let Some(e) = self.in_equation() else {
+            return;
+        };
+        let bbox = shape.bbox(true);
+        let bbox = transformed_rect(
+            Rect::new(
+                bbox.min.x.to_pt() + pos.x.to_pt(),
+                bbox.min.y.to_pt() + pos.y.to_pt(),
+                (bbox.max.x - bbox.min.x).to_pt(),
+                (bbox.max.y - bbox.min.y).to_pt(),
+            ),
+            ts,
+        );
+        self.extend_placeholders(bbox);
+        let item = FrameItem::Shape(shape.clone(), typst::syntax::Span::detached());
+        self.equations[e].shapes.push((bbox, detached, (item, pos, ts)));
+    }
+
+    /// An equation's end: the runs it drew on its page become one run of
+    /// `PowerPoint` math, on the baseline of the line it is in, or, for a
+    /// display equation, in a paragraph of its own that covers what it
+    /// drew. A numbered equation's number stays text, in a paragraph of its
+    /// own. A display equation OMML can't hold becomes a picture.
+    fn equation_end(&mut self, e: usize, at: Point) {
+        let wraps = self.wraps(e, at);
+        let found = &mut self.equations[e];
+        if found.omml.is_err() && !found.block {
+            return;
+        }
+        let omml = found.omml.clone();
+        let (page, block, numbered, tag_y) =
+            (found.page, found.block, found.numbered, found.tag_y);
+        let shapes = std::mem::take(&mut found.shapes);
+        let mut texts = std::mem::take(&mut found.texts);
+        let from = found.runs.min(self.runs.len());
+
+        // A numbered equation's number: text in a text face, or the text
+        // typst set apart at the equation's end or start.
+        let mut number: BTreeSet<usize> =
+            texts.iter().filter(|t| numbered && !t.2).map(|t| t.0).collect();
+        if numbered && number.is_empty() && texts.len() >= 2 {
+            let em = texts.iter().map(|t| t.1.h).fold(0.0, f64::max) / 2.0;
+            let (last, first) = (&texts[texts.len() - 1], &texts[0]);
+            let right = texts[..texts.len() - 1]
+                .iter()
+                .map(|t| t.1.right())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let left = texts[1..].iter().map(|t| t.1.x).fold(f64::INFINITY, f64::min);
+            if last.1.x - right > em {
+                number.insert(last.0);
+            } else if left - first.1.right() > em {
+                number.insert(first.0);
+            }
+        }
+        let number_extents: BTreeMap<usize, (Rect, bool)> = texts
+            .iter()
+            .filter(|t| number.contains(&t.0))
+            .map(|t| (t.0, (t.1, t.2)))
+            .collect();
+        texts.retain(|t| !number.contains(&t.0));
+
+        let drawn: Vec<RawRun> = self.runs.drain(from..).collect();
+        let (glyphs, mut rest): (Vec<RawRun>, Vec<RawRun>) = drawn
+            .into_iter()
+            .partition(|r| r.page == page && !number.contains(&r.order));
+        let rect = texts
+            .iter()
+            .map(|t| t.1)
+            .chain(shapes.iter().map(|s| s.0))
+            .reduce(|a, b| a.union(b));
+        let (Some(first), Some(rect)) = (glyphs.first(), rect) else {
+            // Nothing drawn in a math face: the equation stays as typst drew
+            // it.
+            self.runs.extend(rest);
+            self.replay(shapes);
+            return;
+        };
+        // The number goes in a paragraph of its own, where typst set it,
+        // in the equation's face, as tall as its glyphs: a math font's line
+        // metrics make room for its tallest glyphs.
+        if rest.iter().any(|r| number.contains(&r.order)) {
+            let scope = self.open_scope(ScopeKind::Par, None);
+            self.close_scope(scope);
+            for raw in rest.iter_mut().filter(|r| number.contains(&r.order)) {
+                raw.scope = scope;
+                let run = &mut raw.run;
+                if let Some(&(extent, true)) = number_extents.get(&raw.order)
+                    && run.style.size > 0.0
+                {
+                    run.ascent = ((raw.y - extent.y) / run.style.size).max(0.75);
+                    run.descent = ((extent.bottom() - raw.y) / run.style.size).max(0.25);
+                    run.style.family = MATH_FONT.into();
+                    run.exact = true;
+                }
+            }
+        }
+        let items: Vec<Drawn> = texts
+            .into_iter()
+            .map(|t| t.3)
+            .chain(shapes.iter().map(|s| s.2.clone()))
+            .collect();
+        let omml = match omml {
+            Ok(omml) => omml,
+            Err(why) => {
+                // A display equation OMML can't hold: a picture of it.
+                let Some(png) = self.render_equation(rect, items) else {
+                    self.runs.extend(glyphs.into_iter().chain(rest));
+                    self.replay(shapes);
+                    return;
+                };
+                let order = self.next_order();
+                self.mark_in_table(order);
+                let placeholder = self.open_placeholder();
+                if let Some(read) = self.pages.get_mut(&page) {
+                    read.graphics.push(Graphic::Picture {
+                        order,
+                        rect,
+                        ext: "png",
+                        bytes: png,
+                        placeholder,
+                    });
+                    read.issues.push(Issue::new(
+                        page,
+                        IssueKind::Math,
+                        format!(
+                            "an equation is drawn as a {:.0}×{:.0} pt picture at ({:.0}, \
+                             {:.0}), which PowerPoint can't edit: {why}",
+                            rect.w, rect.h, rect.x, rect.y
+                        ),
+                    ));
+                }
+                self.runs.extend(rest);
+                return;
+            }
+        };
+
+        // An equation in a line that typst broke across lines stays as its
+        // glyphs, line by line: one run of math can't wrap where typst did.
+        if wraps {
+            self.issue(
+                IssueKind::Math,
+                format!(
+                    "an equation in a line that typst breaks across lines (starting {:?}) \
+                     is exported as its glyphs, as PowerPoint text without typst's math \
+                     layout",
+                    clip_text(&first.run.text)
+                ),
+            );
+            self.runs.extend(glyphs.into_iter().chain(rest));
+            self.replay(shapes);
+            return;
+        }
+
+        // Its size: its glyphs' largest; for an equation in a line whose
+        // text is all stacked (a fraction), the text's before it.
+        let largest = glyphs.iter().map(|r| r.run.style.size).fold(0.0, f64::max);
+        let before = self.runs[..from]
+            .iter()
+            .rev()
+            .find(|r| r.scope == first.scope && r.page == page && !r.run.math)
+            .map(|r| r.run.style.size);
+        let mut size = largest;
+        if !block
+            && !omml.on_baseline
+            && let Some(before) = before
+        {
+            size = size.max(before);
+        }
+        let left = glyphs.iter().map(|r| r.run.x).fold(f64::INFINITY, f64::min);
+        let right = glyphs
+            .iter()
+            .map(|r| r.run.x + r.run.width - r.run.trail_ws)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // An equation in a line sits on the line's baseline: where its
+        // first glyph at its full size is, unless all of it is stacked (a
+        // fraction), then where its start tag is (which, at the start of a
+        // paragraph, can be above the line); for rows it stacks, the row
+        // nearest its start tag. A display equation's paragraph only needs
+        // to cover it.
+        let on_line = glyphs
+            .iter()
+            .find(|r| {
+                r.run.style.size >= size - 0.01
+                    && r.run.text.chars().any(|c| !is_combining(c))
+            })
+            .map(|r| r.y);
+        let row = glyphs
+            .iter()
+            .filter(|r| r.run.style.size >= size - 0.01)
+            .map(|r| r.y)
+            .min_by(|a, b| (a - tag_y).abs().total_cmp(&(b - tag_y).abs()));
+        let y = match on_line {
+            _ if !block && omml.breaks && row.is_some() => row.unwrap_or(tag_y),
+            Some(y) if block || omml.on_baseline => y,
+            _ if tag_y >= rect.y - 0.5 && tag_y <= rect.bottom() + 0.5 => tag_y,
+            _ => rect.y + rect.h / 2.0 + 0.25 * size,
+        };
+        let display = block
+            && rest.iter().all(|r| {
+                r.page != page || r.scope != first.scope || r.run.text.trim().is_empty()
+            });
+        let picture = display
+            .then(|| self.render_equation(rect, items))
+            .flatten()
+            .and_then(|png| {
+                let read = self.pages.get_mut(&page)?;
+                read.equation_pictures.push((rect, png));
+                Some(read.equation_pictures.len() - 1)
+            });
+        let mut raw = RawRun { y, ..(*first).clone() };
+        raw.order = glyphs.iter().map(|r| r.order).max().unwrap_or(first.order);
+        let run = &mut raw.run;
+        run.text = omml.text();
+        run.x = left;
+        run.y = y;
+        run.width = right - left;
+        run.natural = right - left;
+        run.lead_ws = 0.0;
+        run.trail_ws = 0.0;
+        run.spaces = vec![];
+        run.trail_spaces = 0;
+        run.hang = 0.0;
+        run.style.size = size;
+        run.style.family = MATH_FONT.into();
+        run.style.script = None;
+        run.style.bold = false;
+        run.style.italic = false;
+        run.tracking = 0.0;
+        run.exact = true;
+        run.ascent = (y - rect.y).max(0.0) / size;
+        run.descent = (rect.bottom() - y).max(0.0) / size;
+        run.math = true;
+        run.picture = picture;
+        run.omml = Some(MathZone {
+            omml: omml.xml,
+            display,
+            plain: omml
+                .pieces
+                .into_iter()
+                .map(|(text, shift)| MathText {
+                    text,
+                    baseline: shift.map(|shift| match shift {
+                        math::Shift::Sup => BaselineShift::Superscript,
+                        math::Shift::Sub => BaselineShift::Subscript,
+                    }),
+                })
+                .collect(),
+        });
+        self.runs.push(raw);
+        self.runs.extend(rest);
+    }
+
+    /// Draws the lines an equation kept aside after all.
+    fn replay(&mut self, shapes: Vec<(Rect, bool, Drawn)>) {
+        for (_, detached, (item, pos, ts)) in shapes {
+            if let FrameItem::Shape(shape, _) = item {
+                self.shape(&shape, detached, pos, ts);
+            }
+        }
+    }
+
+    /// A picture of what an equation draws (`items`), as typst drew it
+    /// within `rect`: a PNG.
+    fn render_equation(&self, rect: Rect, items: Vec<Drawn>) -> Option<Vec<u8>> {
+        let mut frame = Frame::soft(typst::layout::Size::zero());
+        for (item, pos, ts) in items {
+            let mut inner = Frame::soft(typst::layout::Size::zero());
+            inner.push(pos, item);
+            let mut group = GroupItem::new(inner);
+            group.transform = ts;
+            frame.push(Point::zero(), FrameItem::Group(group));
+        }
+        let item = FrameItem::Group(GroupItem::new(frame));
+        let ppp = raster::resolution(rect, rect, false, self.pixel_per_pt).ok()?;
+        raster::render(&item, Point::zero(), Transform::identity(), rect, ppp)
+            .ok()
+            .flatten()
     }
 
     /// The EMF or WMF picture whose preview is open, if one is.
@@ -1336,22 +1875,6 @@ impl Walker {
                 ),
             );
         }
-        if let Some(eq) = self
-            .tags
-            .iter()
-            .find(|t| t.kind == TagKind::Equation)
-            .map(|t| t.location)
-            && self.once(IssueKind::Math, eq)
-        {
-            self.issue(
-                IssueKind::Math,
-                format!(
-                    "an equation (starting {:?}) is exported as its glyphs: PowerPoint sets them as \
-                     text, without typst's math layout",
-                    clip_text(&text.text)
-                ),
-            );
-        }
         if text.stroke.is_some() {
             self.issue(
                 IssueKind::TextStroke,
@@ -1486,6 +2009,8 @@ impl Walker {
                 .unwrap_or_else(|| font.font().info().family.clone()),
             exact,
             math: marks.math,
+            omml: None,
+            picture: None,
         };
         let line_box =
             Rect::new(run.x, y - ascent * size, width, (ascent + descent) * size);
@@ -2860,6 +3385,29 @@ fn upright(ts: Transform) -> bool {
         && ts.sy.get() > EPS
 }
 
+/// Whether `c` is a combining mark (an accent typst draws over a base).
+fn is_combining(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{20d0}'..='\u{20ff}')
+}
+
+/// Where a text item's glyphs are on the page: across its advance, and
+/// from its glyphs' top to their bottom (the font's ascender and descender
+/// for text without outlines).
+fn glyph_extent(text: &TextItem, pos: Point, ts: Transform) -> Rect {
+    let bbox = text.bbox();
+    let (top, bottom) = (bbox.min.y.min(bbox.max.y), bbox.min.y.max(bbox.max.y));
+    let (top, bottom) = if top.to_pt().is_finite() && bottom.to_pt().is_finite() {
+        (top.to_pt(), bottom.to_pt())
+    } else {
+        let metrics = text.font.metrics();
+        let size = text.size.to_pt();
+        (-metrics.ascender.get() * size, metrics.descender.get().abs() * size)
+    };
+    let width = text.width().to_pt();
+    let rect = Rect::new(pos.x.to_pt(), pos.y.to_pt() + top, width, bottom - top);
+    transformed_rect(rect, ts)
+}
+
 fn transformed_rect(rect: Rect, ts: Transform) -> Rect {
     let corners = [
         (rect.x, rect.y),
@@ -2879,6 +3427,11 @@ fn transformed_rect(rect: Rect, ts: Transform) -> Rect {
         y1 = y1.max(p.y.to_pt());
     }
     Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Whether two lengths (in points) are the same, but for rounding.
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
 }
 
 /// Text clipped to 30 characters for messages.
@@ -3021,6 +3574,8 @@ mod tests {
                 face: "ArialMT".into(),
                 exact: true,
                 math: false,
+                omml: None,
+                picture: None,
             },
         }
     }

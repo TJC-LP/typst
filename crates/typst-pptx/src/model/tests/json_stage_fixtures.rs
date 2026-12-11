@@ -160,6 +160,7 @@ fn stage_contracts_roundtrip_through_json_fixtures() {
                     autostyle: false,
                     autofit: false,
                     insets: None,
+                    fallback: None,
                 }),
                 DeckItem::Picture {
                     asset: AssetHandle::from("image-1"),

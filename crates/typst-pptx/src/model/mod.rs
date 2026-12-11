@@ -38,10 +38,10 @@ pub use stages::{
 };
 pub use styles::{
     BaselineShift, BorderSide, Bullet, BulletKind, CellBorders, CellMargins, DashStop,
-    EmbeddedMedia, Fill, Hyperlink, ImageFit, LineCap, LineDash, ParaAlign, ParaProps,
-    Paragraph, PlaceholderContent, PresetDash, Rgb, ShapeKind, ShapeTextStyle, Stroke,
-    TableCell, TemplateContext, TemplateLayout, TemplatePlaceholder,
-    TemplatePlaceholderKind, TextRun, TextStyle, VAlign,
+    EmbeddedMedia, Fill, Hyperlink, ImageFit, LineCap, LineDash, MathText, MathZone,
+    ParaAlign, ParaProps, Paragraph, PlaceholderContent, PresetDash, Rgb, ShapeKind,
+    ShapeTextStyle, Stroke, TableCell, TemplateContext, TemplateLayout,
+    TemplatePlaceholder, TemplatePlaceholderKind, TextRun, TextStyle, VAlign,
 };
 
 #[cfg(test)]

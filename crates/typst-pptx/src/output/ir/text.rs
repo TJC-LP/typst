@@ -67,6 +67,9 @@ pub struct TextRun {
     pub hyperlink: Option<Hyperlink>,
     /// Whether this run represents a line break (renders as `<a:br/>` in PPTX)
     pub is_line_break: bool,
+    /// An equation as `PowerPoint` math (renders as `<a14:m>`); `text` is
+    /// its linear form.
+    pub math: Option<crate::model::MathZone>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,6 +141,7 @@ impl From<&crate::model::TextRun> for TextRun {
             style: TextStyle::from(&run.style),
             hyperlink: run.hyperlink.clone(),
             is_line_break: run.is_line_break,
+            math: run.math.clone(),
         }
     }
 }

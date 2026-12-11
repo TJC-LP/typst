@@ -1,0 +1,525 @@
+//! Equations: native `PowerPoint` math (Office Math, `a14:m` in the
+//! paragraph) built from the equation's content, where typst set it. A
+//! display equation is a centred math paragraph in a box of its own, an
+//! equation in a line sits in the line's text. Each shape that holds math
+//! is in `mc:AlternateContent`, with a fallback for readers without it.
+
+mod support;
+
+use support::{Deck, M, compile_str, deck_str, elements, export, package, texts};
+use typst_pptx::IssueKind;
+
+const PAGE: &str = "#set page(width: 960pt, height: 540pt, margin: 48pt)\n\
+                    #set text(size: 24pt)\n";
+
+/// The deck for `body` on a slide-sized page, checked well formed.
+fn deck(body: &str) -> Deck {
+    let source = format!("{PAGE}{body}");
+    let pptx = export(&compile_str(&source));
+    package::assert_valid(&pptx.bytes, &source);
+    Deck::new(pptx)
+}
+
+/// The Office Math of the slide's equations (`m:oMath`), in order.
+fn equations(slide: &str) -> Vec<String> {
+    elements(slide, "m:oMath")
+}
+
+/// The one equation on slide 1.
+fn equation(deck: &Deck) -> String {
+    let slide = deck.slide(1);
+    let found = equations(&slide);
+    assert_eq!(found.len(), 1, "{slide}");
+    found.into_iter().next().unwrap()
+}
+
+/// The text of the math runs (`m:t`) in `xml`, joined.
+fn math_text(xml: &str) -> String {
+    elements(xml, "m:t")
+        .iter()
+        .map(|t| {
+            let inner = &t[t.find('>').unwrap() + 1..t.rfind('<').unwrap()];
+            inner.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        })
+        .collect()
+}
+
+/// The math text of the `m:<tag>` argument of `xml`'s first `m:<parent>`.
+fn arg(xml: &str, parent: &str, tag: &str) -> String {
+    let parent = &elements(xml, &format!("m:{parent}"))[0];
+    let wrapped = format!("<root xmlns:m=\"{M}\" xmlns:a=\"{A}\">{parent}</root>");
+    let doc = roxmltree::Document::parse(&wrapped).expect("the math parses");
+    let node = doc
+        .root_element()
+        .first_element_child()
+        .and_then(|p| p.children().find(|c| c.has_tag_name((M, tag))))
+        .unwrap_or_else(|| panic!("no m:{tag} in {parent}"));
+    node.descendants()
+        .filter(|n| n.has_tag_name((M, "t")))
+        .filter_map(|n| n.text())
+        .collect()
+}
+
+const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+#[test]
+fn a_fraction_is_stacked_math() {
+    let math = equation(&deck("$ x = (-b plus.minus sqrt(b^2 - 4 a c)) / (2 a) $"));
+    assert_eq!(elements(&math, "m:f").len(), 1, "{math}");
+    // A vertical fraction is OMML's default bar fraction.
+    assert!(!math.contains("<m:type"), "{math}");
+    assert_eq!(arg(&math, "f", "num"), "−𝑏±𝑏2−4𝑎𝑐");
+    assert_eq!(arg(&math, "f", "den"), "2𝑎");
+    // The root and the square in the numerator, in its order.
+    let num = &elements(&math, "m:num")[0];
+    assert!(num.find("<m:rad>").unwrap() < num.find("<m:sSup>").unwrap(), "{num}");
+}
+
+#[test]
+fn scripts_are_raised_and_lowered() {
+    let math = equation(&deck("$ x_i^2 + y^n + z_k $"));
+    assert_eq!(arg(&math, "sSubSup", "e"), "𝑥");
+    assert_eq!(arg(&math, "sSubSup", "sub"), "𝑖");
+    assert_eq!(arg(&math, "sSubSup", "sup"), "2");
+    assert_eq!(arg(&math, "sSup", "sup"), "𝑛");
+    assert_eq!(arg(&math, "sSub", "sub"), "𝑘");
+    // A quoted subscript is upright text, as typst sets it.
+    let math = equation(&deck(r#"$ "SS"_"res" $"#));
+    let sub = &elements(&math, "m:sub")[0];
+    assert!(sub.contains(r#"<m:sty m:val="p"/>"#), "{sub}");
+}
+
+#[test]
+fn roots_with_and_without_an_index() {
+    let math = equation(&deck("$ sqrt(x) + root(3, y) $"));
+    let roots = elements(&math, "m:rad");
+    assert_eq!(roots.len(), 2, "{math}");
+    assert!(roots[0].contains(r#"<m:degHide m:val="1"/>"#), "{}", roots[0]);
+    assert_eq!(math_text(&roots[0]), "𝑥");
+    assert!(!roots[1].contains("degHide"), "{}", roots[1]);
+    assert_eq!(arg(&roots[1], "rad", "deg"), "3");
+    assert_eq!(arg(&roots[1], "rad", "e"), "𝑦");
+}
+
+#[test]
+fn a_sum_takes_its_limits_and_what_it_sums() {
+    // In a display equation, below and above it.
+    let math = equation(&deck("$ sum_(i=1)^n x_i = S $"));
+    let nary = &elements(&math, "m:nary")[0];
+    assert!(nary.contains(r#"<m:chr m:val="∑"/>"#), "{nary}");
+    assert!(nary.contains(r#"<m:limLoc m:val="undOvr"/>"#), "{nary}");
+    assert_eq!(arg(nary, "nary", "sub"), "𝑖=1");
+    assert_eq!(arg(nary, "nary", "sup"), "𝑛");
+    // It sums what follows it, up to the relation.
+    assert_eq!(arg(nary, "nary", "e"), "𝑥𝑖");
+    assert!(math_text(&math).ends_with("=𝑆"), "{math}");
+    // In a line, as scripts; an integral's always.
+    let math = equation(&deck("Sum $sum_(i=1)^n x_i$."));
+    assert!(math.contains(r#"<m:limLoc m:val="subSup"/>"#), "{math}");
+    let math = equation(&deck("$ integral_0^1 f(x) dif x $"));
+    assert!(math.contains(r#"<m:chr m:val="∫"/>"#), "{math}");
+    assert!(math.contains(r#"<m:limLoc m:val="subSup"/>"#), "{math}");
+    // `lim` takes its limit below.
+    let math = equation(&deck("$ lim_(x -> 0) x = 0 $"));
+    assert_eq!(arg(&math, "limLow", "e"), "lim");
+    assert_eq!(arg(&math, "limLow", "lim"), "𝑥→0");
+}
+
+#[test]
+fn accents_delimiters_and_matrices() {
+    let math = equation(&deck("$ hat(beta) = (X^top X)^(-1) X^top y $"));
+    let accent = &elements(&math, "m:acc")[0];
+    assert!(accent.contains("<m:chr m:val=\"\u{302}\"/>"), "{accent}");
+    assert_eq!(arg(accent, "acc", "e"), "𝛽");
+    // The parentheses are delimiters around their content, raised to −1.
+    let sup = &elements(&math, "m:sSup")[0];
+    assert!(sup.contains(r#"<m:begChr m:val="("/><m:endChr m:val=")"/>"#), "{sup}");
+    assert_eq!(arg(sup, "d", "e"), "𝑋⊤𝑋");
+
+    let math = equation(&deck("$ mat(1, 2; 3, 4) + vec(a, b) + cases(1 & x > 0, 0) $"));
+    let matrices = elements(&math, "m:m");
+    assert_eq!(matrices.len(), 2, "{math}");
+    assert_eq!(elements(&matrices[0], "m:mr").len(), 2);
+    assert!(matrices[0].contains(r#"<m:count m:val="2"/>"#), "{}", matrices[0]);
+    assert_eq!(elements(&matrices[1], "m:mr").len(), 2);
+    let cases = &elements(&math, "m:eqArr")[0];
+    assert_eq!(elements(cases, "m:e").len(), 2, "{cases}");
+    assert!(math.contains(r#"<m:begChr m:val="{"/><m:endChr m:val=""/>"#), "{math}");
+}
+
+#[test]
+fn a_display_equation_is_a_centred_math_paragraph_of_its_own() {
+    let deck = deck("= Title\n$ a^2 + b^2 = c^2 $\nAfter.");
+    let slide = deck.slide(1);
+    let paragraph = elements(&slide, "mc:Choice")
+        .into_iter()
+        .flat_map(|choice| elements(&choice, "a:p"))
+        .find(|p| p.contains("<a14:m"))
+        .unwrap_or_else(|| panic!("no math paragraph in {slide}"));
+    assert!(paragraph.contains("<m:oMathPara>"), "{paragraph}");
+    assert!(paragraph.contains(r#"<m:jc m:val="centerGroup"/>"#), "{paragraph}");
+    assert!(paragraph.contains(r#"<a:pPr algn="ctr"/>"#), "{paragraph}");
+    // Nothing but the equation in its box.
+    assert_eq!(texts(&paragraph), "");
+    assert!(!deck.all_text().contains("Title After"), "{}", deck.all_text());
+    // The math runs are set in the text's size, in PowerPoint's math font.
+    let run = &elements(&paragraph, "m:r")[0];
+    assert!(run.contains(r#"sz="2400""#), "{run}");
+    assert!(run.contains(r#"<a:latin typeface="Cambria Math"/>"#), "{run}");
+    // No issue: the equation is PowerPoint's own.
+    assert!(deck.report.issues.iter().all(|i| i.kind != IssueKind::Math));
+}
+
+#[test]
+fn an_equation_in_a_line_stays_in_its_text() {
+    let deck = deck("Euler: $e^(i pi) + 1 = 0$ and more.");
+    let slide = deck.slide(1);
+    let choice = &elements(&slide, "mc:Choice")[0];
+    let paragraph = &elements(choice, "a:p")[0];
+    assert!(paragraph.contains("<a14:m"), "{paragraph}");
+    assert!(!paragraph.contains("<m:oMathPara>"), "{paragraph}");
+    // Between the text before and after it, in one paragraph.
+    let before = paragraph.find("Euler:").unwrap();
+    let math = paragraph.find("<a14:m").unwrap();
+    let after = paragraph.find(" and more.").unwrap();
+    assert!(before < math && math < after, "{paragraph}");
+    assert_eq!(math_text(paragraph), "𝑒𝑖𝜋+1=0");
+}
+
+#[test]
+fn readers_without_office_math_get_a_fallback() {
+    let deck = deck("$ x = 1 / 2 $\nInline $x^2$ here.");
+    let slide = deck.slide(1);
+    let alternates = elements(&slide, "mc:AlternateContent");
+    assert_eq!(alternates.len(), 2, "{slide}");
+    for alternate in &alternates {
+        let choice = &elements(alternate, "mc:Choice")[0];
+        assert!(choice.contains(r#"Requires="a14""#), "{choice}");
+        // The fallback is the same shape: the same id.
+        let ids: Vec<&str> = alternate
+            .match_indices("<p:cNvPr id=\"")
+            .map(|(i, _)| alternate[i + 13..].split('"').next().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "{alternate}");
+        assert_eq!(ids[0], ids[1], "{alternate}");
+    }
+    // A display equation's is a picture of it as typst drew it.
+    let display = &elements(&alternates[0], "mc:Fallback")[0];
+    assert!(display.contains("<p:pic>"), "{display}");
+    assert!(deck.parts_under("ppt/media/").iter().any(|m| m.ends_with(".png")));
+    // An equation in a line's is its text, the script raised.
+    let inline = &elements(&alternates[1], "mc:Fallback")[0];
+    assert!(!inline.contains("<a14:m"), "{inline}");
+    assert_eq!(texts(inline), "Inline 𝑥2 here.");
+    let raised = elements(inline, "a:r")
+        .into_iter()
+        .find(|r| texts(r) == "2")
+        .unwrap_or_else(|| panic!("no run 2 in {inline}"));
+    assert!(raised.contains(r#"baseline="30000""#), "{raised}");
+}
+
+#[test]
+fn a_numbered_equation_keeps_its_number() {
+    let deck = deck("#set math.equation(numbering: \"(1)\")\n$ E = m c^2 $");
+    let slide = deck.slide(1);
+    let math = equation(&deck);
+    assert_eq!(math_text(&math), "𝐸=𝑚𝑐2");
+    // The number is text beside it, not math.
+    let number = support::shape_with(&slide, "(1)");
+    assert!(!number.contains("<a14:m"), "{number}");
+}
+
+#[test]
+fn what_office_math_cant_hold_falls_back() {
+    // A display equation: a picture of it, where typst drew it.
+    let deck = deck("$ x + #box(rect(width: 8pt, height: 8pt)) $");
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    assert_eq!(elements(&slide, "p:pic").len(), 1, "{slide}");
+    assert!(!slide.contains("mc:AlternateContent"), "{slide}");
+    let issue = deck.report.issues.iter().find(|i| i.kind == IssueKind::Math);
+    let issue = issue.unwrap_or_else(|| panic!("{:?}", deck.report.issues));
+    assert!(issue.message.contains("picture"), "{}", issue.message);
+    assert!(issue.message.contains("box"), "{}", issue.message);
+
+    // In a line: its glyphs as text, as before.
+    let deck =
+        deck_str(&format!("{PAGE}Text $x #box(rect(width: 4pt, height: 4pt))$ end."));
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    assert!(texts(&slide).contains('𝑥'), "{slide}");
+    assert!(deck.report.issues.iter().any(|i| i.kind == IssueKind::Math));
+}
+
+#[test]
+fn equations_in_a_placeholder_are_math_too() {
+    let source = "#import \"/templates/slides.typ\": *\n#show: deck\n\
+                  #title-and-content[Math][Inline $a/b$ and\n$ sum_(k=1)^n k = (n (n+1)) / 2 $]\n";
+    let pptx = export(&compile_str(source));
+    package::assert_valid(&pptx.bytes, source);
+    let deck = Deck::new(pptx);
+    let slide = deck.slide(1);
+    assert!(!equations(&slide).is_empty(), "{slide}");
+    // Each placeholder that holds math has its plain-text fallback.
+    for fallback in elements(&slide, "mc:Fallback") {
+        assert!(!fallback.contains("<a14:m"), "{fallback}");
+    }
+    assert!(deck.all_text().contains("Inline"), "{}", deck.all_text());
+}
+
+#[test]
+fn equations_in_table_cells_are_math_too() {
+    let deck = deck("#table(columns: 2, [Area], [$pi r^2$], [Ratio], [$a / b$])");
+    let slide = deck.slide(1);
+    let table = &elements(&slide, "mc:Choice")[0];
+    assert!(table.contains("<a:tbl>"), "{table}");
+    assert_eq!(equations(table).len(), 2, "{table}");
+    let fallback = &elements(&slide, "mc:Fallback")[0];
+    assert!(fallback.contains("<a:tbl>") && !fallback.contains("<a14:m"), "{fallback}");
+    assert!(texts(fallback).contains("𝜋𝑟2"), "{fallback}");
+}
+
+#[test]
+fn an_equation_typst_wraps_keeps_its_lines() {
+    // typst breaks the equation across two lines of the paragraph: it stays
+    // as its glyphs, line by line, in a box on the slide, in text order.
+    let deck = deck(
+        "The loss we minimise over all the parameters of the model is \
+         $L(theta) = sum_(i=1)^n (y_i - f(x_i; theta))^2 + lambda norm(theta)^2 + mu$ \
+         and then more words follow here to fill a second line of text.",
+    );
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    let shape = support::shape_with(&slide, "The loss");
+    let (x, _, w, _) = support::frame_pt(&shape);
+    assert!(x >= 0.0 && x + w <= 960.0, "{x} {w}");
+    let text = texts(&shape);
+    assert!(text.find("The loss").unwrap() < text.find('𝜆').unwrap(), "{text}");
+    assert!(text.find('𝜆').unwrap() < text.find("and then").unwrap(), "{text}");
+    assert!(deck.report.issues.iter().any(|i| i.kind == IssueKind::Math));
+}
+
+#[test]
+fn an_equation_with_a_line_break_stays_in_its_place() {
+    // typst stacks the rows in the line: the rows are an equation array,
+    // between the text before and after the equation.
+    let deck = deck("Inline with break $a \\ b$ end.");
+    let slide = deck.slide(1);
+    let choice = &elements(&slide, "mc:Choice")[0];
+    let paragraph = &elements(choice, "a:p")[0];
+    let before = paragraph.find("Inline with break").unwrap();
+    let math = paragraph.find("<a14:m").unwrap();
+    let after = paragraph.find(" end.").unwrap();
+    assert!(before < math && math < after, "{paragraph}");
+    assert_eq!(elements(paragraph, "m:eqArr").len(), 1, "{paragraph}");
+    assert_eq!(elements(&slide, "a:p").len(), 2, "{slide}");
+}
+
+#[test]
+fn spaces_around_quoted_text_stay() {
+    let math = equation(&deck(r#"$ cases(1 "if" x > 0) quad x "for all" y $"#));
+    let runs = elements(&math, "m:r");
+    let quoted = |text: &str| {
+        runs.iter()
+            .find(|r| math_text(r) == text)
+            .unwrap_or_else(|| panic!("no run {text:?} in {math}"))
+            .clone()
+    };
+    // Text with its spaces is normal text, which keeps them.
+    assert!(quoted(" if ").contains("<m:nor/>"));
+    assert!(quoted(" for all ").contains("<m:nor/>"));
+    // Spaces between symbols stay out.
+    assert!(!math_text(&math).contains("𝑥 >"), "{math}");
+}
+
+#[test]
+fn an_alignment_point_aligns_only_rows() {
+    let math = equation(&deck("$ a &= b + c $"));
+    assert!(!math_text(&math).contains('&'), "{math}");
+    let math = equation(&deck("$ a &= b \\ &= c $"));
+    assert_eq!(math_text(&elements(&math, "m:eqArr")[0]).matches('&').count(), 2);
+}
+
+#[test]
+fn office_math_keeps_the_schema_order_and_minimum() {
+    // A struck-out cross: up, then down.
+    let math = equation(&deck("$ cancel(x, cross: #true) $"));
+    let up = math.find("strikeBLTR").unwrap();
+    let down = math.find("strikeTLBR").unwrap();
+    assert!(up < down, "{math}");
+    // Empty matrices, vectors and cases: a row with a cell at least.
+    let math = equation(&deck("$ vec() + mat() + cases() $"));
+    for matrix in elements(&math, "m:m") {
+        let rows = elements(&matrix, "m:mr");
+        assert!(!rows.is_empty(), "{matrix}");
+        assert!(rows.iter().all(|r| r.contains("<m:e")), "{matrix}");
+    }
+    let array = &elements(&math, "m:eqArr")[0];
+    assert!(array.contains("<m:e"), "{array}");
+}
+
+#[test]
+fn a_fallback_repeats_only_its_choices_id() {
+    let pptx = export(&compile_str(&format!("{PAGE}= Title\n$ x = 1 / 2 $")));
+    assert!(package::problems(&pptx.bytes).is_empty());
+    // A fallback with another shape's id is a repeated id.
+    let parts = support::unzip(&pptx.bytes);
+    let slide = String::from_utf8(parts["ppt/slides/slide1.xml"].clone()).unwrap();
+    let fallback = slide.find("<mc:Fallback>").unwrap();
+    let id = slide[fallback..].find("<p:cNvPr id=\"").unwrap() + fallback + 13;
+    let end = slide[id..].find('"').unwrap() + id;
+    let bad = format!("{}2{}", &slide[..id], &slide[end..]);
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in &parts {
+        out.start_file(name.as_str(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let data = if name == "ppt/slides/slide1.xml" { bad.as_bytes() } else { data };
+        std::io::Write::write_all(&mut out, data).unwrap();
+    }
+    let bytes = out.finish().unwrap().into_inner();
+    let problems = package::problems(&bytes);
+    assert!(problems.iter().any(|p| p.contains("used twice")), "{problems:?}");
+}
+
+#[test]
+fn fractions_in_a_line_stay_math() {
+    // A fraction's denominator sits lower, and further left than its
+    // numerator: the equation doesn't wrap.
+    for (source, num, den) in [
+        ("Half is $1/2$ here.", "1", "2"),
+        ("And $(a+b)/(c+d)$ end.", "𝑎+𝑏", "𝑐+𝑑"),
+        ("Nested $1/(1+1/x)$ fine.", "1", "1+1𝑥"),
+    ] {
+        let deck = deck(source);
+        let math = equation(&deck);
+        assert_eq!(arg(&math, "f", "num"), num, "{source}: {math}");
+        assert_eq!(arg(&math, "f", "den"), den, "{source}: {math}");
+        let slide = deck.slide(1);
+        let choice = &elements(&slide, "mc:Choice")[0];
+        assert_eq!(elements(choice, "a:p").len(), 1, "{source}: {choice}");
+        assert!(deck.report.issues.iter().all(|i| i.kind != IssueKind::Math));
+    }
+}
+
+/// Whether the deck reports an equation that typst breaks across lines.
+fn wrapped(deck: &Deck) -> bool {
+    deck.report
+        .issues
+        .iter()
+        .any(|i| i.kind == IssueKind::Math && i.message.contains("breaks across lines"))
+}
+
+#[test]
+fn stacked_math_in_one_line_stays_math() {
+    // Fractions, limits and matrices stack in the line: each equation is
+    // in one line, whatever its first piece is and where it starts.
+    for (source, count) in [
+        ("A $limits(sum)_(i=1, dots, n)^n x_i + 1$ b.", 1),
+        ("B $x + display(1/(a+b+c))$ b.", 1),
+        ("C $display(x/(a+b+c)) y$ b.", 1),
+        ("D $limits(X)_(a + b + c) + y$ b.", 1),
+        (r#"E $frac(1, a+b+c, style: "horizontal") + x$ b."#, 1),
+        ("F $P = display((a+b)/(c+d))$ and $display(1/2) x$ b.", 2),
+        ("$display(1/(a+b+c)) + x$ starts.", 1),
+        ("$mat(1, 2; 3, 4) x = y$ starts a line.", 1),
+        (r#"$cases(1 "if" x > 0, 0 "otherwise") = f(x)$ starts too."#, 1),
+        ("$mat(delim: #none, 1; 100) + x$ and $vec(1, 2, 3) y$ end.", 2),
+        (
+            "Mid $display(max_(1 <= i <= n)) x_i + 1$ and \
+             $underbrace(a+b, \"sum of three terms\") + x$ and \
+             $display(1/(a+b+c)) + x$ end.",
+            3,
+        ),
+        (
+            "Also $x + display(sum_(i=1)^n i)$ and $display(lim_(n -> oo)) a_n = 0$ \
+             and $1/(a+b+c) + x$ end.",
+            3,
+        ),
+        (
+            "#set par(leading: 0.1em)\n\
+             Tight lines with a tall $display(1/(a+b+c)) + x$ fraction and more words \
+             so that the paragraph runs on to a second line of text here.",
+            1,
+        ),
+        ("Tight $1/(a+b+c) + x$ and $x + display((a+b)/(c+d))$ end.", 2),
+        ("And $a/b$ too, also $x/y + 1$ and $(a+b)/(c+d)$ and $1/2 x$ end.", 4),
+        ("Nested $1/(1+1/x)$ and $binom(n, k)$ and $x^(1/2)$ and $sqrt(1/2)$ fine.", 4),
+        // typst puts the equation on the box's second line, its start tag
+        // at the end of the first.
+        ("#box(width: 200pt)[Some words here $x/(a+b) + y$ end.]", 1),
+        ("#box(width: 200pt)[Some words here $x^2 + y$ end.]", 1),
+    ] {
+        let deck = deck(source);
+        let slide = deck.slide(1);
+        assert_eq!(equations(&slide).len(), count, "{source}: {slide}");
+        assert!(!wrapped(&deck), "{source}: {:?}", deck.report.issues);
+    }
+}
+
+#[test]
+fn equations_typst_wraps_keep_their_lines() {
+    // The equation is in two or more lines: at the start of the paragraph,
+    // in a box, in a centred paragraph, alone in a box, in a table cell.
+    for source in [
+        "$L(theta) = sum_(i=1)^n (y_i - f(x_i; theta))^2 + lambda norm(theta)^2 + mu + a + b \
+         + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r + s$ and then more.",
+        "#box(width: 300pt)[$a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p$ \
+         end.]",
+        "#set align(center)\n\
+         Short lead $L(theta) = sum_(i=1)^n (y_i - f(x_i; theta))^2 + lambda norm(theta)^2 \
+         + mu + a + b + c + d + e + f + g + h + i + j + k + l + m + n$ x.",
+        "#set align(center)\n\
+         #box(width: 200pt)[Lead $a + b + c + d + e + f + g + h + i$ x.]",
+        "#box(width: 150pt)[C $display(x/(a+b+c)) = display(y/(a+b+c))$ b.]",
+        "#box(width: 150pt)[$display(x/(a+b+c)) = display(y/(a+b+c))$]",
+        "#table(columns: (150pt,), [$display(x/(a+b+c)) = display(y/(a+b+c))$])",
+    ] {
+        let deck = deck(source);
+        let slide = deck.slide(1);
+        assert!(equations(&slide).is_empty(), "{source}: {slide}");
+        assert!(wrapped(&deck), "{source}: {:?}", deck.report.issues);
+        // Its glyphs stay, line by line.
+        assert!(texts(&slide).contains('𝑎'), "{source}: {slide}");
+    }
+}
+
+#[test]
+fn equations_in_a_line_with_breaks_and_hidden_parts_stay_in_place() {
+    // Rows typst stacks in the line, content Office Math can't hold (its
+    // glyphs), and an attached operator with spacing: none of them wraps.
+    let deck = deck(
+        "Inline with break $a \\ b$ end. $#hide[x] + y$ and \
+         $stretch(=)^\"def\" class(\"relation\", x) thin med thick quad wide$.",
+    );
+    let slide = deck.slide(1);
+    assert_eq!(equations(&slide).len(), 2, "{slide}");
+    assert!(!wrapped(&deck), "{:?}", deck.report.issues);
+    let choice = &elements(&slide, "mc:Choice")[0];
+    let paragraph = &elements(choice, "a:p")[0];
+    let first = paragraph.find("<a14:m").unwrap();
+    assert!(paragraph.find("Inline with break").unwrap() < first, "{paragraph}");
+    assert!(first < paragraph.find(" end.").unwrap(), "{paragraph}");
+}
+
+#[test]
+fn adversarial_equations_stay_where_typst_set_them() {
+    let source = "#set text(size: 14pt)\n\
+        = Adversarial\n\
+        $ \"<a:rPr/> & </m:t> ]]>\" + \"a\\u{1}b\\u{FFFE}c\" + \" lead\" + x #h(1fr) y \
+        #h(-3pt) z #h(3000em) $\n\
+        $ mat(delim: #none, 1; 2) + mat(augment: #1, 1, 2; 3, 4) $\n\
+        $ lr(( a \\ b )) $\n\
+        Inline with break $a \\ b$ end. $#hide[x] + y$ and \
+        $stretch(=)^\"def\" class(\"relation\", x) thin med thick quad wide$.\n\
+        $ #text(size: 30pt)[$x$] + #text(fill: red)[y] + #[$z^2$] + mat(1, 2; 3) + vec() \
+        + cases() + mat() $\n\
+        #rotate(20deg)[$ a/b $]\n\
+        #scale(200%)[$x^2$]\n\
+        #place(top + right)[$ p/q $]\n\
+        $ sum_(i=1)^n $\n\
+        $ ∫ + ∑ + product_i^n = lim_n $\n";
+    let deck = deck(source);
+    let slide = deck.slide(1);
+    assert_eq!(equations(&slide).len(), 9, "{slide}");
+    assert!(!wrapped(&deck), "{:?}", deck.report.issues);
+}
