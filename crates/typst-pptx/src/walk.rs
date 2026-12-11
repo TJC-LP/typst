@@ -935,12 +935,13 @@ impl Walker {
                         self.equations[e].placed.push((self.groups.clone(), Some(y)));
                     }
                 }
-                FrameItem::Shape(shape, span) if let Some(e) = self.in_equation() => {
-                    self.equation_shape(shape, span.is_detached(), *pos, ts);
-                    self.equations[e].placed.push((self.groups.clone(), None));
-                }
                 FrameItem::Shape(shape, span) => {
-                    self.shape(shape, span.is_detached(), *pos, ts);
+                    if let Some(e) = self.in_equation() {
+                        self.equation_shape(shape, span.is_detached(), *pos, ts);
+                        self.equations[e].placed.push((self.groups.clone(), None));
+                    } else {
+                        self.shape(shape, span.is_detached(), *pos, ts);
+                    }
                 }
                 FrameItem::Image(image, size, _) => {
                     let size = typst::layout::Size::new(size.x, size.y);

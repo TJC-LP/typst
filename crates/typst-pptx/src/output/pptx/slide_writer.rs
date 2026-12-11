@@ -652,11 +652,13 @@ fn with_math_fallback(
         return elem;
     }
     let mut again = before;
-    let fallback = match item {
-        Item::TextBox(text_box) if let Some(picture) = &text_box.fallback => {
-            lower(picture, &mut again)
-        }
-        _ => lower(&without_math(item), &mut again),
+    let picture = match item {
+        Item::TextBox(text_box) => text_box.fallback.as_deref(),
+        _ => None,
+    };
+    let fallback = match picture {
+        Some(picture) => lower(picture, &mut again),
+        None => lower(&without_math(item), &mut again),
     };
     alternate(elem, fallback)
 }
