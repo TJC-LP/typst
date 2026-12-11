@@ -96,6 +96,7 @@ fn deck_model_validate_reports_missing_asset_handles() {
         slides: vec![DeckSlide {
             name: Some("Slide 1".to_string()),
             layout_name: Some("Title and Content".to_string()),
+            notes: None,
             fills: Vec::new(),
             items: vec![DeckItem::Picture {
                 asset: AssetHandle::from("missing-asset"),

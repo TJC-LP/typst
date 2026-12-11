@@ -60,6 +60,7 @@ fixtures! {
     flow_multi_slide_nested_lists: "flow/multi_slide_nested_lists.typ",
     flow_shapes: "flow/shapes.typ",
     flow_smart_quotes: "flow/smart_quotes.typ",
+    flow_speaker_notes: "flow/speaker_notes.typ",
     flow_styles: "flow/styles.typ",
     flow_table: "flow/table.typ",
     flow_table_stroke_fn: "flow/table_stroke_fn.typ",
@@ -73,6 +74,7 @@ fixtures! {
     templates_inline_raw: "templates/inline_raw.typ",
     templates_layouts: "templates/layouts.typ",
     templates_list_then_table: "templates/list_then_table.typ",
+    templates_notes: "templates/notes.typ",
     templates_placeholder_colspan: "templates/placeholder_colspan.typ",
     templates_switches: "templates/switches.typ",
 }

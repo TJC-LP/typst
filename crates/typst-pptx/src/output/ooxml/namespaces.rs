@@ -83,6 +83,9 @@ pub mod rel_type {
     /// Table styles relationship
     pub const TABLE_STYLES: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles";
+    /// Notes slide relationship
+    pub const NOTES_SLIDE: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
     /// Chart relationship
     pub const CHART: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";

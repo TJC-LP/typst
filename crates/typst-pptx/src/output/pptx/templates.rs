@@ -323,8 +323,21 @@ pub fn root_rels() -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>\n  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n  <Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/>\n</Relationships>".to_string()
 }
 
+/// The presentation's relationship id of its notes master, when it has one:
+/// after the slides' and the other parts'.
 #[must_use]
-pub fn presentation_rels(_num_layouts: usize, num_slides: usize) -> String {
+pub const fn notes_master_rel_id(num_slides: usize) -> usize {
+    num_slides + 6
+}
+
+/// The presentation's relationships; `notes_master`: whether the deck has
+/// a notes master ([`notes_master_rel_id`]).
+#[must_use]
+pub fn presentation_rels(
+    _num_layouts: usize,
+    num_slides: usize,
+    notes_master: bool,
+) -> String {
     let mut rels = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>",
     );
@@ -344,6 +357,13 @@ pub fn presentation_rels(_num_layouts: usize, num_slides: usize) -> String {
         rels,
         "\n  <Relationship Id=\"rId{pres_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps\" Target=\"presProps.xml\"/>\n  <Relationship Id=\"rId{view_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/viewProps\" Target=\"viewProps.xml\"/>\n  <Relationship Id=\"rId{theme_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>\n  <Relationship Id=\"rId{table_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles\" Target=\"tableStyles.xml\"/>",
     );
+    if notes_master {
+        let _ = write!(
+            rels,
+            "\n  <Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster\" Target=\"notesMasters/notesMaster1.xml\"/>",
+            notes_master_rel_id(num_slides)
+        );
+    }
     rels.push_str("\n</Relationships>");
     rels
 }
@@ -360,8 +380,10 @@ pub fn slide_size(size: Size) -> Size {
     Size { w_pt: side(size.w_pt), h_pt: side(size.h_pt) }
 }
 
+/// The presentation part; `notes_master`: whether the deck has a notes
+/// master ([`notes_master_rel_id`]).
 #[must_use]
-pub fn presentation_xml(size: Size, num_slides: usize) -> String {
+pub fn presentation_xml(size: Size, num_slides: usize, notes_master: bool) -> String {
     let size = slide_size(size);
     let cx = emu_from_pt(size.w_pt);
     let cy = emu_from_pt(size.h_pt);
@@ -372,8 +394,16 @@ pub fn presentation_xml(size: Size, num_slides: usize) -> String {
         let id = 256 + i as i32;
         let _ = write!(sld_ids, r#"<p:sldId id="{}" r:id="rId{}"/>"#, id, i + 2);
     }
+    let notes_master_ids = if notes_master {
+        format!(
+            r#"<p:notesMasterIdLst><p:notesMasterId r:id="rId{}"/></p:notesMasterIdLst>"#,
+            notes_master_rel_id(num_slides)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n  <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\n  <p:sldIdLst>{sld_ids}</p:sldIdLst>\n  <p:sldSz cx=\"{cx}\" cy=\"{cy}\"/>\n  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n{DEFAULT_PRESENTATION_TEXT_STYLE}\n</p:presentation>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n  <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>{notes_master_ids}\n  <p:sldIdLst>{sld_ids}</p:sldIdLst>\n  <p:sldSz cx=\"{cx}\" cy=\"{cy}\"/>\n  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n{DEFAULT_PRESENTATION_TEXT_STYLE}\n</p:presentation>"
     )
 }
 

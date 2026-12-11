@@ -83,6 +83,13 @@
 //! hands what the deck lost or shows differently to typst's diagnostics as
 //! warnings ([`Report::warnings`]).
 //!
+//! Speaker notes are `metadata((t: "Note", v: text))` labelled `pdfpc`
+//! ([`NOTES_LABEL`]), as Polylux's and Touying's `speaker-note` write them
+//! for pdfpc's presenter console: the text of each on a page becomes its
+//! slide's notes in `PowerPoint`'s Notes pane, a paragraph a line, several
+//! on one page joined by a blank line. A slide whose table continues on
+//! more slides has its notes on the first.
+//!
 //! A deck template package can stamp its version on the document, a string
 //! `metadata` labelled `pptx:package-version`. When it isn't the version
 //! this exporter reads its labels as ([`PACKAGE_VERSION`]), the report says
@@ -108,6 +115,7 @@ mod deck;
 mod direct;
 mod fit;
 mod media;
+mod notes;
 mod number;
 mod pagination;
 mod raster;
@@ -195,6 +203,12 @@ impl std::error::Error for Error {}
 /// template file's bytes.
 pub const TEMPLATE_LABEL: &str = "pptx:template";
 
+/// The label on a speaker note's `metadata`, whose value is a dictionary
+/// `(t: "Note", v: text)`: the convention of pdfpc's `.pdfpc` files, which
+/// Polylux's and Touying's `speaker-note` follow. Its text becomes the
+/// notes of the slide of the page it is on.
+pub const NOTES_LABEL: &str = "pdfpc";
+
 /// The label a deck template package puts on the `metadata` that carries
 /// its version, a string.
 pub const PACKAGE_VERSION_LABEL: &str = "pptx:package-version";
@@ -229,8 +243,12 @@ fn build(
     options: &PptxOptions,
 ) -> Result<(DeckModel, Report, Option<TemplateArtifacts>), Error> {
     let (artifacts, leave_art, why) = template_artifacts(document)?;
-    let pages =
+    let mut pages =
         walk::read(document, options.pixel_per_pt, artifacts.is_some(), leave_art);
+    let mut notes = notes::read(document);
+    for page in &mut pages {
+        page.notes = notes.remove(&page.number);
+    }
     let (model, mut report) =
         deck::build(pages, artifacts.as_ref().map(|a| &a.master), leave_art);
     if let Some(why) = why {
@@ -1777,6 +1795,26 @@ mod tests {
         assert!(pptx.report.issues.iter().any(|i| i.kind == IssueKind::Continued
             && i.slide == 1
             && i.message.contains(&format!("continues on {} slides", slides.len()))));
+    }
+
+    #[test]
+    fn a_note_goes_on_the_first_slide_of_a_continued_table() {
+        let source = format!(
+            "{TEMPLATE}#set page(width: 1280pt, height: 720pt, margin: 0pt)\n{}\
+             #metadata((t: \"Note\", v: \"Only once.\")) <pdfpc>\n",
+            long_table(1, 40, "")
+        );
+        let pptx = pptx(&compile(&source), &PptxOptions::default()).unwrap();
+        let slides = slides(&pptx.bytes);
+        assert!(slides.len() > 1, "{:?}", pptx.report.issues);
+        for k in 1..=slides.len() {
+            let rels = part(&pptx.bytes, &format!("ppt/slides/_rels/slide{k}.xml.rels"))
+                .unwrap();
+            assert_eq!(rels.contains("notesSlide"), k == 1, "slide {k}: {rels}");
+        }
+        let notes = part(&pptx.bytes, "ppt/notesSlides/notesSlide1.xml").unwrap();
+        assert!(notes.contains("<a:t>Only once.</a:t>"), "{notes}");
+        assert!(part(&pptx.bytes, "ppt/notesSlides/notesSlide2.xml").is_none());
     }
 
     #[test]

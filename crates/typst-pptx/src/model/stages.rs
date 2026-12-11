@@ -799,6 +799,9 @@ pub struct DeckSlide {
     pub fills: Vec<PlannedPlaceholderFill>,
     /// Free-positioned items in draw order (first is bottom-most).
     pub items: Vec<DeckItem>,
+    /// Speaker notes, one paragraph a line; `None` gives the slide no notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 /// A free-positioned item of a [`DeckSlide`], fully resolved for export.

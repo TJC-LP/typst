@@ -302,6 +302,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title Slide".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::Picture {
                     asset: AssetHandle::from("image-1"),
@@ -365,6 +366,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: None,
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::Chart {
                     asset: chart_handle.clone(),
@@ -408,6 +410,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: None,
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::Chart {
                     asset: chart_handle.clone(),

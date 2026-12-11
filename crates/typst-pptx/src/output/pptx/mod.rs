@@ -3,6 +3,7 @@
 pub(crate) mod export_context;
 pub(crate) mod export_package;
 pub(crate) mod master_layout_writer;
+mod notes;
 pub(crate) mod payload_types;
 pub(crate) mod slide_writer;
 pub(crate) mod template_types;
