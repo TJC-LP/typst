@@ -129,12 +129,121 @@ fn behaviour_switches_turn_shrink_and_list_style_off() {
     let deck = deck_fixture("templates/switches.typ");
     let on = shape_with(&deck.slide(1), "The template");
     assert!(on.contains("<a:normAutofit/>"), "{on}");
-    assert!(!on.contains("<a:buChar"), "{on}");
+    // The template's layout draws no bullet in its body (`a:buNone`), so
+    // the fill writes the list's own, with the list style on too.
+    assert!(on.contains("<a:buChar"), "{on}");
     let off = shape_with(&deck.slide(2), "Typst");
     assert!(!off.contains("normAutofit"), "{off}");
     assert!(off.contains("<a:buChar"), "{off}");
     let title = placeholder(&deck.slide(2), r#"type="title""#);
     assert!(!title.contains("normAutofit"), "{title}");
+}
+
+/// The `a:pPr` of the paragraph in `shape` whose text is `text`.
+fn p_pr(shape: &str, text: &str) -> String {
+    elements(shape, "a:p")
+        .into_iter()
+        .find(|p| texts(p).trim() == text)
+        .and_then(|p| elements(&p, "a:pPr").into_iter().next())
+        .unwrap_or_else(|| panic!("no paragraph {text:?} in {shape}"))
+}
+
+/// An `a:pPr` attribute in EMU (0 when it has none).
+fn emu(ppr: &str, attr: &str) -> i64 {
+    ppr.split(&format!(" {attr}=\""))
+        .nth(1)
+        .map_or(0, |rest| rest.split('"').next().unwrap().parse().unwrap())
+}
+
+/// The template's body layout says `a:buNone` at every level, as a layout
+/// that leaves bullets to the slide's text does. A list in the placeholder
+/// writes its bullets, with typst's hanging indents, as a list in a text
+/// box does: the layout's level wins over the master's bullet, so a bullet
+/// left to the template would show none.
+#[test]
+fn bullets_in_a_placeholder_whose_layout_has_none() {
+    let deck = deck_fixture("templates/placeholder_lists.typ");
+    let body = shape_with(&deck.slide(1), "Alpha bullet");
+    assert!(body.contains("<p:ph"), "{body}");
+    let free = shape_with(&deck.slide(3), "Alpha bullet");
+    assert!(!free.contains("<p:ph"), "{free}");
+    for item in ["Alpha bullet", "Beta bullet", "Beta nested bullet", "Gamma bullet"] {
+        let ppr = p_pr(&body, item);
+        assert!(ppr.contains("<a:buChar"), "{item}: {ppr}");
+        assert!(emu(&ppr, "marL") > 0 && emu(&ppr, "indent") < 0, "{item}: {ppr}");
+        // As in the text box.
+        let in_box = p_pr(&free, item);
+        assert_eq!(emu(&ppr, "marL"), emu(&in_box, "marL"), "{item}: {ppr} {in_box}");
+        assert_eq!(emu(&ppr, "indent"), emu(&in_box, "indent"), "{item}: {ppr} {in_box}");
+    }
+    assert!(p_pr(&body, "Alpha bullet").contains(r#"<a:buChar char="•"/>"#), "{body}");
+    assert!(
+        emu(&p_pr(&body, "Beta nested bullet"), "marL")
+            > emu(&p_pr(&body, "Beta bullet"), "marL"),
+        "{body}"
+    );
+}
+
+/// Numbered items in that placeholder: numbered, with a hanging indent, so
+/// the number doesn't run into the text.
+#[test]
+fn numbers_in_a_placeholder_whose_layout_has_none() {
+    let deck = deck_fixture("templates/placeholder_lists.typ");
+    let body = shape_with(&deck.slide(2), "Alpha number");
+    assert!(body.contains("<p:ph"), "{body}");
+    for item in ["Alpha number", "Beta number", "Gamma number"] {
+        let ppr = p_pr(&body, item);
+        assert!(ppr.contains(r#"<a:buAutoNum type="arabicPeriod""#), "{item}: {ppr}");
+        assert!(emu(&ppr, "marL") > 0, "{item}: {ppr}");
+        assert!(emu(&ppr, "indent") < 0, "{item}: {ppr}");
+    }
+}
+
+/// The same list in a text box of its own keeps typst's bullets and
+/// indents.
+#[test]
+fn the_same_list_in_a_text_box() {
+    let deck = deck_fixture("templates/placeholder_lists.typ");
+    let free = shape_with(&deck.slide(3), "Alpha bullet");
+    assert!(!free.contains("<p:ph"), "{free}");
+    for item in ["Alpha bullet", "Beta bullet", "Beta nested bullet", "Gamma bullet"] {
+        let ppr = p_pr(&free, item);
+        assert!(ppr.contains("<a:buChar"), "{item}: {ppr}");
+        assert!(emu(&ppr, "marL") > 0 && emu(&ppr, "indent") < 0, "{item}: {ppr}");
+    }
+}
+
+/// Two lists side by side in a placeholder: each starts at the left of
+/// its own column, the right one not indented as if nested.
+#[test]
+fn lists_side_by_side_in_a_placeholder() {
+    let deck = deck_fixture("templates/placeholder_lists.typ");
+    let body = shape_with(&deck.slide(4), "Left first");
+    let left = p_pr(&body, "Left first");
+    let right = p_pr(&body, "Right first");
+    assert_eq!(emu(&left, "marL"), emu(&right, "marL"), "{body}");
+    assert!(right.contains(r#"lvl="0""#), "{right}");
+}
+
+/// A layout that draws the list's bullets itself: the items take them,
+/// writing no bullet of their own and none as text.
+#[test]
+fn bullets_the_layout_draws() {
+    let deck = deck_fixture("templates/layout_bullets.typ");
+    let layout = deck.xml(&deck.slide_layout(1));
+    assert!(layout.contains(r#"<a:buChar char="•"/>"#), "{layout}");
+    let body = shape_with(&deck.slide(1), "Alpha bullet");
+    assert!(body.contains("<p:ph"), "{body}");
+    for item in ["Alpha bullet", "Beta bullet", "Beta nested bullet", "Gamma bullet"] {
+        let ppr = p_pr(&body, item);
+        assert!(
+            !ppr.contains("<a:buChar") && !ppr.contains("<a:buNone"),
+            "{item}: {ppr}"
+        );
+        assert!(!ppr.contains("marL="), "{item}: {ppr}");
+    }
+    assert!(p_pr(&body, "Beta nested bullet").contains(r#"lvl="1""#), "{body}");
+    assert!(!texts(&body).contains('•'), "{body}");
 }
 
 /// A body fill holding a list and a table fills no placeholder: the list

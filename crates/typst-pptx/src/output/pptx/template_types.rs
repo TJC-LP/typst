@@ -109,6 +109,10 @@ pub struct PlaceholderSpec {
     pub frame: Frame,
     /// Default text styling from template (resolved theme references).
     pub default_style: Option<PlaceholderDefaultStyle>,
+    /// The placeholder's own list levels (its layout `a:lstStyle`), first
+    /// level first; empty when it has none. A bullet a level sets, or
+    /// `a:buNone`, wins over the master's body style at that level.
+    pub levels: Vec<BodyLevelStyle>,
     /// Left text inset (`a:bodyPr/@lIns`) in points.
     pub inset_left_pt: f64,
     /// Top text inset (`a:bodyPr/@tIns`) in points.

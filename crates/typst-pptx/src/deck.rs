@@ -965,6 +965,8 @@ fn cell_paragraphs(cell: &CellRead, paras: &[&Prepared]) -> Vec<Paragraph> {
     let own = Expected {
         first: None,
         levels: &[],
+        own: &[],
+        starts: None,
         list_style: false,
         unscale: false,
         base: None,
@@ -1327,6 +1329,15 @@ fn fit_lines(paras: &[&Prepared]) -> Vec<fit::Line> {
 struct Expected<'a> {
     first: Option<&'a PlaceholderDefaultStyle>,
     levels: &'a [BodyLevelStyle],
+    /// The placeholder's own list levels, from its layout: where one sets a
+    /// bullet or none, `PowerPoint` takes it over the master's level.
+    own: &'a [BodyLevelStyle],
+    /// Where each of the fill's lists starts (its leftmost item, by the
+    /// outermost list), for a list item that keeps typst's indents: its
+    /// margin counts from there, so a nested item stays nested and a list
+    /// beside another doesn't. `None` (a table cell's text) counts from
+    /// each item.
+    starts: Option<Vec<(Location, f64)>>,
     /// Whether the fill takes the template's list style: when not, its
     /// bullets are written as typst drew them.
     list_style: bool,
@@ -1349,29 +1360,76 @@ impl<'a> Expected<'a> {
         Self {
             first: spec.default_style.as_ref(),
             levels,
+            own: &spec.levels,
+            starts: Some(vec![]),
             list_style,
             unscale: true,
             base: None,
         }
     }
 
+    /// Whether the template draws a marker at list level `index` (0 the
+    /// first): the placeholder's own level where it sets a bullet or none,
+    /// else the master's body level, else (the first level, with neither)
+    /// the placeholder's style.
+    fn marks(&self, index: usize) -> bool {
+        match self.own_level(index).or_else(|| self.levels.get(index)) {
+            Some(l) => {
+                !l.bullet_none && (l.bullet_char.is_some() || l.bullet_auto_num.is_some())
+            }
+            None => {
+                index == 0
+                    && self.first.is_some_and(|s| {
+                        s.bullet_char.is_some() || s.bullet_auto_num.is_some()
+                    })
+            }
+        }
+    }
+
+    /// The placeholder's own list level `index` where it sets a bullet or
+    /// none.
+    fn own_level(&self, index: usize) -> Option<&'a BodyLevelStyle> {
+        self.own.get(index).filter(|l| {
+            l.bullet_none || l.bullet_char.is_some() || l.bullet_auto_num.is_some()
+        })
+    }
+
     fn paragraphs(&self, paras: &[&Prepared]) -> Vec<Paragraph> {
-        let this = Expected { base: base_face(paras), ..self.clone() };
+        let starts = self.starts.as_ref().map(|_| {
+            let mut starts: Vec<(Location, f64)> = vec![];
+            for p in paras.iter().filter(|p| p.bullet.is_some()) {
+                let Some(root) = p.list_root else { continue };
+                match starts.iter_mut().find(|(r, _)| *r == root) {
+                    Some((_, left)) => *left = left.min(p.left),
+                    None => starts.push((root, p.left)),
+                }
+            }
+            starts
+        });
+        let this = Expected { base: base_face(paras), starts, ..self.clone() };
         let mut out: Vec<Paragraph> = paras.iter().map(|p| this.paragraph(p)).collect();
         number_from(&mut out, paras.iter().copied());
         out
     }
 
     fn paragraph(&self, p: &Prepared) -> Paragraph {
-        let level = p.level.unwrap_or(0) as usize;
-        let runs = flowing_runs(p, |run| self.run(run, level));
-        let level = self.levels.get(level);
+        let index = p.level.unwrap_or(0) as usize;
+        let runs = flowing_runs(p, |run| self.run(run, index));
+        let level = self.levels.get(index);
+        // Whether the template draws a marker at the item's level: where it
+        // doesn't (its layout says `a:buNone`), the item keeps typst's
+        // marker and indents, as `PowerPoint` would otherwise show none.
+        let marks = self.marks(index);
         let bullet = p.bullet.clone().map(|mut bullet| {
             let inherited = self.list_style
+                && marks
                 && bullet.kind == BulletKind::Unordered
-                && bullet.char_override.is_some_and(|c| {
-                    self.first.and_then(|s| s.bullet_char) == Some(c)
-                        || level.and_then(|l| l.bullet_char) == Some(c)
+                && bullet.char_override.is_some_and(|c| match self.own_level(index) {
+                    Some(own) => own.bullet_char == Some(c),
+                    None => {
+                        (index == 0 && self.first.and_then(|s| s.bullet_char) == Some(c))
+                            || level.and_then(|l| l.bullet_char) == Some(c)
+                    }
                 });
             if inherited {
                 bullet.char_override = None;
@@ -1379,12 +1437,20 @@ impl<'a> Expected<'a> {
             }
             bullet
         });
-        // The template's indents, or without its list style, typst's.
-        let own = |v: f64| (!self.list_style && v != 0.0).then_some(v);
+        // The template's indents, or without its list style, typst's; and
+        // typst's for an item at a level the template draws no marker at.
+        let typst = !self.list_style || (p.bullet.is_some() && !marks);
+        let own = |v: f64| (typst && v != 0.0).then_some(v);
+        let shift = p
+            .bullet
+            .as_ref()
+            .and(p.list_root)
+            .and_then(|root| self.starts.as_ref()?.iter().find(|(r, _)| *r == root))
+            .map_or(0.0, |(_, left)| (p.left - left).max(0.0));
         Paragraph {
             props: ParaProps {
                 align: Some(p.align),
-                indent_pt: own(p.mar_l),
+                indent_pt: own(p.mar_l + shift),
                 first_line_indent_pt: own(p.indent),
                 bullet,
                 level: p.level,
@@ -3279,6 +3345,8 @@ mod tests {
         let expect = Expected {
             first: Some(&first),
             levels: &levels,
+            own: &[],
+            starts: None,
             list_style: true,
             unscale: false,
             base: None,
@@ -3289,6 +3357,128 @@ mod tests {
         assert_eq!(expect.run(&plain, 0).style.bold, Some(false));
         assert_eq!(expect.run(&bold, 1).style.bold, Some(true));
         assert_eq!(expect.run(&plain, 1).style.bold, None);
+    }
+
+    /// A level's bullet is the placeholder's own where its layout sets one
+    /// or none, else the master's, as in `PowerPoint`. Where the template
+    /// draws none, an item keeps its marker and typst's indents; where it
+    /// draws the item's marker, the item takes the template's.
+    #[test]
+    fn a_layout_level_without_a_bullet_keeps_the_items_marker() {
+        let mut para = bullet_para();
+        para.marker.as_mut().unwrap().text = "•".into();
+        let mut issues = vec![];
+        let p = prepare(&para, 1, &mut issues).remove(0);
+        let first =
+            PlaceholderDefaultStyle { bullet_char: Some('•'), ..Default::default() };
+        let master = [BodyLevelStyle {
+            bullet_char: Some('•'),
+            mar_l_emu: Some(228_600),
+            indent_emu: Some(-228_600),
+            ..Default::default()
+        }];
+        let fill = |own: &[BodyLevelStyle], list_style: bool| {
+            Expected {
+                first: Some(&first),
+                levels: &master,
+                own,
+                starts: None,
+                list_style,
+                unscale: false,
+                base: None,
+            }
+            .paragraph(&p)
+            .props
+        };
+        let char_of = |props: &ParaProps| props.bullet.as_ref().unwrap().char_override;
+
+        // The layout sets nothing: the master's bullet and indents.
+        let props = fill(&[], true);
+        assert_eq!(char_of(&props), None);
+        assert_eq!((props.indent_pt, props.first_line_indent_pt), (None, None));
+
+        // The layout says none: the item's own bullet and typst's indents.
+        let none = [BodyLevelStyle { bullet_none: true, ..Default::default() }];
+        let props = fill(&none, true);
+        assert_eq!(char_of(&props), Some('•'));
+        assert_eq!(props.indent_pt, Some(12.5));
+        assert_eq!(props.first_line_indent_pt, Some(-12.5));
+
+        // The layout draws another bullet: the item's own, at the
+        // template's indents.
+        let dash = [BodyLevelStyle { bullet_char: Some('–'), ..Default::default() }];
+        let props = fill(&dash, true);
+        assert_eq!(char_of(&props), Some('•'));
+        assert_eq!((props.indent_pt, props.first_line_indent_pt), (None, None));
+
+        // The layout draws the item's bullet: the template's.
+        let same = [BodyLevelStyle { bullet_char: Some('•'), ..Default::default() }];
+        assert_eq!(char_of(&fill(&same, true)), None);
+
+        // The list style off: typst's bullet and indents, as before.
+        let props = fill(&[], false);
+        assert_eq!(char_of(&props), Some('•'));
+        assert_eq!(props.indent_pt, Some(12.5));
+    }
+
+    /// The placeholder's first-level bullet is that level's only: a deeper
+    /// item with the same marker, at a level whose bullet is the master's
+    /// other one, keeps its own.
+    #[test]
+    fn a_first_level_bullet_is_not_a_deeper_levels() {
+        let mut para = bullet_para();
+        para.marker.as_mut().unwrap().text = "–".into();
+        let mut issues = vec![];
+        let mut p = prepare(&para, 1, &mut issues).remove(0);
+        p.level = Some(2);
+        let first =
+            PlaceholderDefaultStyle { bullet_char: Some('–'), ..Default::default() };
+        let own = [BodyLevelStyle { bullet_char: Some('–'), ..Default::default() }];
+        let bullet = BodyLevelStyle { bullet_char: Some('•'), ..Default::default() };
+        let master = [bullet.clone(), bullet.clone(), bullet];
+        let props = Expected {
+            first: Some(&first),
+            levels: &master,
+            own: &own,
+            starts: None,
+            list_style: true,
+            unscale: false,
+            base: None,
+        }
+        .paragraph(&p)
+        .props;
+        assert_eq!(props.bullet.unwrap().char_override, Some('–'));
+    }
+
+    /// A numbered item at a level the template draws no bullet at keeps
+    /// typst's hanging indent, so its number doesn't run into its text.
+    #[test]
+    fn a_numbered_item_where_the_layout_has_no_bullet_hangs() {
+        let mut issues = vec![];
+        let p = prepare(&enum_item("a.", 44.43, 12.9, 51.46, "alpha"), 1, &mut issues)
+            .remove(0);
+        let master = [BodyLevelStyle { bullet_char: Some('•'), ..Default::default() }];
+        let none = [BodyLevelStyle { bullet_none: true, ..Default::default() }];
+        let fill = |own: &[BodyLevelStyle]| {
+            Expected {
+                first: None,
+                levels: &master,
+                own,
+                starts: None,
+                list_style: true,
+                unscale: false,
+                base: None,
+            }
+            .paragraph(&p)
+            .props
+        };
+        let props = fill(&none);
+        assert!(props.bullet.as_ref().is_some_and(|b| b.kind == BulletKind::Decimal));
+        assert!(props.indent_pt.is_some_and(|v| v > 0.0), "{props:?}");
+        assert!(props.first_line_indent_pt.is_some_and(|v| v < 0.0), "{props:?}");
+        // Where the template draws a bullet, its indents, as before.
+        let props = fill(&[]);
+        assert_eq!((props.indent_pt, props.first_line_indent_pt), (None, None));
     }
 
     #[test]

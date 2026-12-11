@@ -71,9 +71,11 @@ fixtures! {
     templates_dictionary: "templates/dictionary.typ",
     templates_direct_elements: "templates/direct_elements.typ",
     templates_inline_raw: "templates/inline_raw.typ",
+    templates_layout_bullets: "templates/layout_bullets.typ",
     templates_layouts: "templates/layouts.typ",
     templates_list_then_table: "templates/list_then_table.typ",
     templates_placeholder_colspan: "templates/placeholder_colspan.typ",
+    templates_placeholder_lists: "templates/placeholder_lists.typ",
     templates_switches: "templates/switches.typ",
 }
 
