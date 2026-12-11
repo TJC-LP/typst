@@ -81,6 +81,19 @@ fn spec(fields: &HashMap<&str, &str>) -> Result<(DslChartSpec, Option<String>), 
             }
         },
     };
+    // Point colours colour a pie's slices and a bar chart's first series.
+    let why_no_points = (point_colors.is_some()
+        && !matches!(chart_type.as_str(), "pie" | "bar" | "column"))
+    .then(|| format!("{chart_type} charts do not take point colours (`pc`)"));
+    let why_points = if matches!(chart_type.as_str(), "bar" | "column") {
+        bar_point_color_issues(point_colors.as_deref(), series[0].values.len())
+    } else {
+        None
+    };
+    let why = [why, why_no_points, why_points]
+        .into_iter()
+        .flatten()
+        .reduce(|why, more| format!("{why}; {more}"));
     let float = |key: &str| number(fields.get(key)?);
     let switch = |key: &str| fields.get(key) != Some(&"0");
     let spec = DslChartSpec {
@@ -111,6 +124,35 @@ fn spec(fields: &HashMap<&str, &str>) -> Result<(DslChartSpec, Option<String>), 
         ..DslChartSpec::default()
     };
     Ok((spec, why))
+}
+
+/// What a bar chart's builder leaves out of its first series' point
+/// colours (`pc`), as `point-colors` would report it: the entries past its
+/// last point, and colours a chart can't take (not bare `RRGGBB` hex or a
+/// theme colour name).
+fn bar_point_color_issues(
+    colors: Option<&[Option<String>]>,
+    points: usize,
+) -> Option<String> {
+    let colors = colors?;
+    let mut issues = Vec::new();
+    if colors.len() > points {
+        issues.push(format!(
+            "it has {} point colours (`pc`) for {points} points; the extra ones are ignored",
+            colors.len()
+        ));
+    }
+    for (point, color) in colors.iter().take(points).enumerate() {
+        if let Some(color) = color
+            && !crate::input::chart_builder::is_chart_color(color)
+        {
+            issues.push(format!(
+                "point colour (`pc`) \"{color}\" for point {point} is not an RRGGBB hex \
+                 colour without a leading '#' or a theme colour name, and is skipped"
+            ));
+        }
+    }
+    (!issues.is_empty()).then(|| issues.join("; "))
 }
 
 /// The exact-layout options with the plot area's lengths to a ten
@@ -320,6 +362,68 @@ mod tests {
         // Only colours the chart picks: none of the label's.
         let spec = from_label(&label("none,none")).unwrap().unwrap().0;
         assert_eq!(spec.series[0].colors, None);
+    }
+
+    #[test]
+    fn point_colours_on_a_chart_that_takes_none_are_reported() {
+        let label = |ct: &str, ser: &str| {
+            format!("pptx:slide:1:chart:0:ct={ct};cats=A|B;ser={ser};pc=ff0000,none")
+        };
+        let (_, why) = from_label(&label("line", "S~1~2")).unwrap().unwrap();
+        assert_eq!(why.as_deref(), Some("line charts do not take point colours (`pc`)"));
+        let (_, why) = from_label(&label("range-bar", "Base~1~2||Range~1~1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            why.as_deref(),
+            Some("range-bar charts do not take point colours (`pc`)")
+        );
+        for ct in ["bar", "pie"] {
+            let (_, why) = from_label(&label(ct, "S~1~2")).unwrap().unwrap();
+            assert_eq!(why, None, "{ct}");
+        }
+    }
+
+    #[test]
+    fn bar_point_colours_a_chart_cant_take_are_reported_and_left_out() {
+        let label = |pc: &str| {
+            format!(
+                "pptx:slide:1:chart:0:ct=bar;cats=N|S|W;ser=X~12~\u{2212}18~27;pc={pc}"
+            )
+        };
+        let xml = |spec: &DslChartSpec| {
+            String::from_utf8(crate::input::chart_builder::build_chart_xml(spec).unwrap())
+                .unwrap()
+        };
+
+        // A colour that isn't hex or a theme name is skipped, not written.
+        let (spec, why) = from_label(&label("red,none,none")).unwrap().unwrap();
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "point colour (`pc`) \"red\" for point 0 is not an RRGGBB hex colour \
+                 without a leading '#' or a theme colour name, and is skipped"
+            )
+        );
+        let out = xml(&spec);
+        assert!(!out.contains("val=\"red\""), "{out}");
+        assert!(!out.contains("<c:dPt>"), "{out}");
+
+        // Entries past the last point are ignored; the others still apply.
+        let (spec, why) = from_label(&label("FF0000,none,00FF00,0000FF,accent2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "it has 5 point colours (`pc`) for 3 points; the extra ones are ignored"
+            )
+        );
+        let out = xml(&spec);
+        assert_eq!(out.matches("<c:dPt>").count(), 2, "{out}");
+        assert!(out.contains("FF0000") && out.contains("00FF00"), "{out}");
+        assert!(!out.contains("0000FF") && !out.contains("accent2"), "{out}");
+        assert!(!out.contains("<c:idx val=\"3\"/>"), "{out}");
     }
 
     #[test]

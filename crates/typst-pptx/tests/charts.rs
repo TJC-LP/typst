@@ -152,3 +152,62 @@ fn every_kind_of_chart() {
     // A chart part each.
     assert_eq!(chart_parts(&deck).len(), 4);
 }
+
+/// Chart settings reach every kind of chart that can carry them, and one
+/// that can't is reported.
+#[test]
+fn chart_settings_on_every_kind() {
+    let deck = deck_fixture("charts/settings.typ");
+    let charts: Vec<usize> = deck.report.slides.iter().map(|s| s.charts).collect();
+    assert_eq!(charts, [1, 1, 1, 1, 1, 1], "{:?}", deck.report.issues);
+
+    // Waterfall and range bars: their value axis bounds and major unit, and
+    // their legend where it was put.
+    for (slide, min, max, unit, legend) in
+        [(1, "80", "140", "20", "b"), (2, "0", "40", "5", "t")]
+    {
+        let chart = chart_of(&deck, slide);
+        let axis = value_axis(&chart);
+        assert!(axis.contains(&format!(r#"<c:min val="{min}"/>"#)), "{axis}");
+        assert!(axis.contains(&format!(r#"<c:max val="{max}"/>"#)), "{axis}");
+        assert!(axis.contains(&format!(r#"<c:majorUnit val="{unit}"/>"#)), "{axis}");
+        assert!(chart.contains(&format!(r#"<c:legendPos val="{legend}"/>"#)), "{chart}");
+    }
+
+    // Line series: their colours on their lines.
+    let line = chart_of(&deck, 3);
+    let series = elements(&line, "c:ser");
+    for (ser, color) in series.iter().zip(["2E7D32", "C62828"]) {
+        let sp_pr = elements(ser, "c:spPr").into_iter().next().unwrap();
+        assert!(
+            sp_pr.contains(&format!(
+                r#"<a:ln w="28575"><a:solidFill><a:srgbClr val="{color}"/>"#
+            )),
+            "{ser}"
+        );
+    }
+
+    // Column chart: the first and third bars in their own colours.
+    let column = chart_of(&deck, 4);
+    let points = elements(&column, "c:dPt");
+    assert_eq!(points.len(), 2, "{column}");
+    assert!(points[0].contains(r#"<c:idx val="0"/>"#) && points[0].contains("2E7D32"));
+    assert!(points[1].contains(r#"<c:idx val="2"/>"#) && points[1].contains("C62828"));
+
+    // Pie: the chart-wide text options.
+    let pie = chart_of(&deck, 5);
+    assert!(
+        pie.contains(r#"<a:defRPr sz="1400"><a:solidFill><a:srgbClr val="C62828"/></a:solidFill><a:latin typeface="Arial"/>"#),
+        "{pie}"
+    );
+
+    // Line chart point colours: reported, not dropped silently.
+    let line = chart_of(&deck, 6);
+    assert!(!line.contains("<c:dPt>"), "{line}");
+    assert!(
+        deck.report.issues.iter().any(|issue| issue.slide == 6
+            && issue.message.contains("line charts do not take point colours")),
+        "{:?}",
+        deck.report.issues
+    );
+}

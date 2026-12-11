@@ -22,7 +22,7 @@ use drawingml_charts::ast::{
 
 use super::{
     DEFAULT_DATA_LABEL_FONT_SIZE_PT, chart_color_spec, font_size_hundredths,
-    invisible_series_properties, normalize_scheme_color_name,
+    invisible_series_properties, is_chart_color,
 };
 use crate::model::{DslChartExtras, DslChartSpec, DslPlotArea, DslPointOverride};
 
@@ -100,27 +100,44 @@ fn authored_option_names(extras: &DslChartExtras) -> Vec<&'static str> {
     .collect()
 }
 
-/// Bar and column charts take every option; waterfall charts take only a
-/// label colour per series; other chart types take none.
+/// Whether a chart type takes an option.
+///
+/// Bar and column charts take every option. The chart-wide options (plot
+/// area, text style, auto title, frame) apply to every chart type; the axis
+/// options to the types with axes. Waterfall and range-bar charts are
+/// stacked bars over an invisible base series, so they take a gap width
+/// and a label colour per series but not an overlap, which would unstack
+/// them, or per-point overrides, whose series are the derived ones; a
+/// range-bar chart's categories are reversed already.
+fn chart_type_takes(chart_type: &str, option: &str) -> bool {
+    match option {
+        "plot-area" | "font" | "font-size" | "text-color" | "auto-title" | "frame" => {
+            true
+        }
+        "show-value-axis" => chart_type != "pie",
+        "reverse-categories" => {
+            matches!(chart_type, "bar" | "column" | "line" | "waterfall")
+        }
+        "gap-width" | "series-label-colors" => {
+            matches!(chart_type, "bar" | "column" | "waterfall" | "range-bar")
+        }
+        _ => matches!(chart_type, "bar" | "column"),
+    }
+}
+
+/// Rejects the options a chart type doesn't take.
 fn validate_chart_type_support(
     chart_type: &str,
     extras: &DslChartExtras,
 ) -> Result<(), String> {
-    let unsupported: Vec<&str> = match chart_type {
-        "bar" | "column" => Vec::new(),
-        "waterfall" => authored_option_names(extras)
-            .into_iter()
-            .filter(|name| *name != "series-label-colors")
-            .collect(),
-        _ => authored_option_names(extras),
-    };
+    let unsupported: Vec<&str> = authored_option_names(extras)
+        .into_iter()
+        .filter(|name| !chart_type_takes(chart_type, name))
+        .collect();
     if unsupported.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "{chart_type} charts do not take {}; these options are for bar-chart",
-            unsupported.join(", ")
-        ))
+        Err(format!("{chart_type} charts do not take {}", unsupported.join(", ")))
     }
 }
 
@@ -222,8 +239,7 @@ fn validate_bar_geometry(extras: &DslChartExtras) -> Result<(), String> {
 /// scheme name. The value goes into `a:srgbClr val` as is, so a leading `#`
 /// (not hex) is rejected rather than written.
 fn validate_color(color: &str, what: &str) -> Result<(), String> {
-    let is_hex = color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if is_hex || normalize_scheme_color_name(color).is_some() {
+    if is_chart_color(color) {
         Ok(())
     } else {
         Err(format!(
@@ -511,6 +527,21 @@ pub(super) fn apply_series_extras(
         }
         ser.data_labels = series_data_labels(spec, chart_labels, series_idx);
     }
+}
+
+/// `c:dPt` entries for a series' point colours as a chart label gives them
+/// (`None` for a point that keeps the series fill).
+pub(super) fn point_color_data_points(
+    colors: &[Option<String>],
+    invert_if_negative: bool,
+) -> Vec<DataPoint> {
+    let fills: Vec<DslPointOverride> = colors
+        .iter()
+        .map(|color| {
+            color.clone().map_or(DslPointOverride::Auto, DslPointOverride::Value)
+        })
+        .collect();
+    point_fill_data_points(&fills, invert_if_negative)
 }
 
 /// `c:dPt` entries for the non-auto fills of one series. Bar points carry
@@ -1543,13 +1574,12 @@ mod tests {
             chart_type: "line".to_string(),
             ..builder_spec(DslChartExtras {
                 font: Some("Arial".to_string()),
+                overlap: Some(100),
                 ..Default::default()
             })
         };
         assert!(
-            error(&line).ends_with(
-                "line charts do not take font; these options are for bar-chart"
-            ),
+            error(&line).ends_with("line charts do not take overlap"),
             "{}",
             error(&line)
         );
@@ -1581,13 +1611,154 @@ mod tests {
             "{increase}"
         );
         assert!(!ser_section(&xml, 2).contains("00B050"));
-        let with_layout = DslChartSpec {
-            extras: Some(DslChartExtras { frame: Some(false), ..Default::default() }),
+        let with_points = DslChartSpec {
+            extras: Some(DslChartExtras {
+                frame: Some(false),
+                point_colors: Some(vec![None]),
+                ..Default::default()
+            }),
             ..waterfall
         };
-        assert!(error(&with_layout).ends_with(
-            "waterfall charts do not take frame; these options are for bar-chart"
-        ));
+        assert!(
+            error(&with_points).ends_with("waterfall charts do not take point-colors"),
+            "{}",
+            error(&with_points)
+        );
+        let range_bar = DslChartSpec {
+            chart_type: "range-bar".to_string(),
+            series: vec![series("Base", &[1.0, 2.0]), series("Range", &[3.0, 4.0])],
+            categories: ["A", "B"].map(String::from).to_vec(),
+            ..builder_spec(DslChartExtras {
+                reverse_categories: Some(true),
+                overlap: Some(0),
+                ..Default::default()
+            })
+        };
+        assert!(
+            error(&range_bar)
+                .ends_with("range-bar charts do not take reverse-categories, overlap"),
+            "{}",
+            error(&range_bar)
+        );
+        let pie = DslChartSpec {
+            chart_type: "pie".to_string(),
+            series: vec![series("Share", &[1.0, 2.0])],
+            categories: ["A", "B"].map(String::from).to_vec(),
+            ..builder_spec(DslChartExtras {
+                show_value_axis: Some(false),
+                ..Default::default()
+            })
+        };
+        assert!(
+            error(&pie).ends_with("pie charts do not take show-value-axis"),
+            "{}",
+            error(&pie)
+        );
+    }
+
+    /// The chart-wide options (plot area, text style, auto title, frame)
+    /// reach every chart type, and the axis and bar options every type
+    /// that has axes or bars.
+    #[test]
+    fn chart_wide_options_reach_every_chart_type() {
+        let chart_wide = DslChartExtras {
+            plot_area: Some(DslPlotArea {
+                x: 20.0,
+                y: 10.0,
+                width: 300.0,
+                height: 140.0,
+            }),
+            font: Some("Arial".to_string()),
+            font_size_pt: Some(12.0),
+            text_color: Some("262626".to_string()),
+            auto_title: Some(false),
+            frame: Some(false),
+            ..Default::default()
+        };
+        let line = DslChartSpec {
+            chart_type: "line".to_string(),
+            label_position: None,
+            ..builder_spec(DslChartExtras {
+                show_value_axis: Some(false),
+                reverse_categories: Some(true),
+                ..chart_wide.clone()
+            })
+        };
+        let pie = DslChartSpec {
+            chart_type: "pie".to_string(),
+            series: vec![series("Share", &[1.0, 2.0])],
+            categories: ["A", "B"].map(String::from).to_vec(),
+            label_position: None,
+            ..builder_spec(chart_wide.clone())
+        };
+        let waterfall = DslChartSpec {
+            chart_type: "waterfall".to_string(),
+            grouping: String::new(),
+            series: vec![
+                series("Base", &[0.0, 100.0, 0.0]),
+                series("Increase", &[0.0, 30.0, 0.0]),
+                series("Decrease", &[0.0, 0.0, 0.0]),
+                series("Total", &[100.0, 0.0, 130.0]),
+            ],
+            categories: ["FY23", "Price", "FY24"].map(String::from).to_vec(),
+            label_position: None,
+            ..builder_spec(DslChartExtras {
+                show_value_axis: Some(false),
+                reverse_categories: Some(true),
+                gap_width: Some(80),
+                ..chart_wide.clone()
+            })
+        };
+        let range_bar = DslChartSpec {
+            chart_type: "range-bar".to_string(),
+            grouping: String::new(),
+            series: vec![series("Base", &[1.0, 2.0]), series("Range", &[3.0, 4.0])],
+            categories: ["A", "B"].map(String::from).to_vec(),
+            label_position: None,
+            ..builder_spec(DslChartExtras {
+                show_value_axis: Some(false),
+                gap_width: Some(80),
+                series_label_colors: Some(vec![None, Some("00B050".to_string())]),
+                ..chart_wide
+            })
+        };
+        for spec in [&line, &pie, &waterfall, &range_bar] {
+            let xml = xml(spec);
+            let kind = &spec.chart_type;
+            assert!(xml.contains("<c:layoutTarget val=\"inner\"/>"), "{kind}: {xml}");
+            assert!(
+                xml.contains("<a:defRPr sz=\"1200\"><a:solidFill><a:srgbClr val=\"262626\"/></a:solidFill><a:latin typeface=\"Arial\"/>"),
+                "{kind}: {xml}"
+            );
+            assert!(xml.contains("<c:autoTitleDeleted val=\"1\"/>"), "{kind}: {xml}");
+            assert!(xml.contains("<c:roundedCorners val=\"0\"/>"), "{kind}: {xml}");
+            assert_schema_order(&xml);
+        }
+        for spec in [&line, &waterfall, &range_bar] {
+            let xml = xml(spec);
+            let value_axis = section(&xml, "<c:valAx>", "</c:valAx>");
+            assert!(value_axis.contains("<c:delete val=\"1\"/>"), "{value_axis}");
+        }
+        for spec in [&line, &waterfall] {
+            let xml = xml(spec);
+            let category_axis = section(&xml, "<c:catAx>", "</c:catAx>");
+            assert!(
+                category_axis.contains("<c:orientation val=\"maxMin\"/>"),
+                "{category_axis}"
+            );
+        }
+        for spec in [&waterfall, &range_bar] {
+            assert!(
+                xml(spec).contains("<c:gapWidth val=\"80\"/>"),
+                "{}",
+                spec.chart_type
+            );
+        }
+        let range_bar_labels = DslChartSpec { show_labels: true, ..range_bar };
+        assert!(
+            ser_section(&xml(&range_bar_labels), 1)
+                .contains("<a:srgbClr val=\"00B050\"/>")
+        );
     }
 
     /// Outside-end labels on stacked bars make `PowerPoint` repair the chart,
