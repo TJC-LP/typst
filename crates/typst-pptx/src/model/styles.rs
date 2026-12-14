@@ -94,12 +94,30 @@ pub struct TextRun {
     /// Inline formatting of the run.
     #[serde(default)]
     pub style: TextStyle,
-    /// Target URL; lowered to `a:hlinkClick` over an external hyperlink relationship.
+    /// Where clicking the run goes; lowered to `a:hlinkClick`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hyperlink: Option<String>,
+    pub hyperlink: Option<Hyperlink>,
     /// `true` marks a soft line break, lowered as `a:br` instead of `a:r`.
     #[serde(default)]
     pub is_line_break: bool,
+}
+
+/// Where a run's link goes.
+///
+/// Serialized as a URL string, or as `{"slide": n}` for a slide of the deck.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Hyperlink {
+    /// An external URL, over a hyperlink relationship with
+    /// `TargetMode="External"`.
+    Url(String),
+    /// Another slide of the deck, by its number from 1, over a slide
+    /// relationship with `action="ppaction://hlinksldjump"`. A number past
+    /// the deck's last slide is left off.
+    Slide {
+        /// The slide's number, from 1.
+        slide: usize,
+    },
 }
 
 /// A paragraph: runs of text sharing alignment, indentation, and bullet style.

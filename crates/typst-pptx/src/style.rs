@@ -79,8 +79,17 @@ pub struct RunStyle {
     pub underline: bool,
     pub strike: bool,
     pub script: Option<Script>,
-    /// The URL of a link around the text.
-    pub link: Option<String>,
+    /// Where a link around the text goes.
+    pub link: Option<Link>,
+}
+
+/// Where a link around text goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    /// A URL.
+    Url(String),
+    /// A page of the document, from 1.
+    Page(usize),
 }
 
 /// A paint, as a colour the deck model can carry.

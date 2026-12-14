@@ -117,7 +117,7 @@ fn test_compile_pptx_warnings() {
     let source = project.write(
         "deck.typ",
         "#metadata(\"0.0.0-stale\") <pptx:package-version>\n\
-         = Intro <intro>\n#link(<intro>)[Back to the start]",
+         = Intro <intro>\n#link((page: 9, x: 0pt, y: 0pt))[Back to the start]",
     );
     let deck = project.path("deck.pptx");
 
@@ -128,7 +128,7 @@ fn test_compile_pptx_warnings() {
     assert!(stderr.contains("warning: PowerPoint export: the template package is version 0.0.0-stale, but this exporter reads version"), "{stderr}");
     assert!(stderr.contains(warning), "{stderr}");
     assert!(
-        stderr.contains("hint: slide 1: \"Back to the start\" links inside the document"),
+        stderr.contains("hint: slide 1: \"Back to the start\" links to a place in the document no page shows"),
         "{stderr}"
     );
     assert!(std::fs::read(&deck).unwrap().starts_with(b"PK"));

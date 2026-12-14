@@ -6,14 +6,14 @@
 use std::collections::HashMap;
 
 use super::export_context::ExportContext;
-use crate::model::ShapeKind;
+use crate::model::{Hyperlink, ShapeKind};
 use crate::output::ir::{Frame, Item, Picture, PlaceholderFill, Slide};
 use crate::output::ooxml::drawing_ml as a;
 use crate::output::ooxml::ids::{RelType, RelationshipManager, ShapeIdAllocator};
 use crate::output::ooxml::lower::{
     PlaceholderTextStyleContext, TextBodyInsets, lower_item,
     lower_picture_for_placeholder_with_type, lower_table_for_placeholder_with_type,
-    lower_textbox_for_placeholder_with_style,
+    lower_textbox_for_placeholder_with_style, slide_target,
 };
 use crate::output::ooxml::presentation_ml as p;
 use crate::output::ooxml::{Element, pt_to_emu, serialize};
@@ -811,8 +811,14 @@ fn pre_register_hyperlink_rels(slide: &Slide, rels: &mut RelationshipManager) {
         if let Item::TextBox(tb) = item {
             for para in &tb.paragraphs {
                 for run in &para.runs {
-                    if let Some(url) = &run.hyperlink {
-                        rels.add(RelType::Hyperlink, url.clone(), true);
+                    match &run.hyperlink {
+                        Some(Hyperlink::Url(url)) => {
+                            rels.add(RelType::Hyperlink, url.clone(), true);
+                        }
+                        Some(Hyperlink::Slide { slide }) => {
+                            rels.add(RelType::Slide, slide_target(*slide), false);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1222,7 +1228,9 @@ mod tests {
                     runs: vec![TextRun {
                         text: "Link".to_string(),
                         style: TextStyle::default(),
-                        hyperlink: Some("https://example.com".to_string()),
+                        hyperlink: Some(Hyperlink::Url(
+                            "https://example.com".to_string(),
+                        )),
                         is_line_break: false,
                     }],
                 }],

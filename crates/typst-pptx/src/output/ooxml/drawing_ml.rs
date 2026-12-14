@@ -797,18 +797,31 @@ impl RPrBuilder {
     /// without it, `PowerPoint` draws linked text in the theme's hyperlink
     /// colour.
     #[must_use]
-    pub fn hlink_click(mut self, r_id: &str) -> Self {
+    pub fn hlink_click(self, r_id: &str) -> Self {
+        self.click(r_id, None)
+    }
+
+    /// Add a click action that jumps to the slide the relationship `r_id`
+    /// targets (`ppaction://hlinksldjump`), in the run's own colour as
+    /// [`Self::hlink_click`].
+    #[must_use]
+    pub fn slide_jump_click(self, r_id: &str) -> Self {
+        self.click(r_id, Some("ppaction://hlinksldjump"))
+    }
+
+    fn click(mut self, r_id: &str, action: Option<&str>) -> Self {
         let colour = Element::empty(Some(AHYP), "hlinkClr")
             .with_ns_attr("xmlns", "ahyp", uri::HYPERLINK_COLOR_2018)
             .with_attr("val", "tx");
         let ext = Element::new(Some(A), "ext")
             .with_attr("uri", "{A12FA001-AC4F-418D-AE19-62706E023703}")
             .with_child(colour);
-        self.children.push(
-            Element::new(Some(A), "hlinkClick")
-                .with_ns_attr("r", "id", r_id)
-                .with_child(Element::new(Some(A), "extLst").with_child(ext)),
-        );
+        let mut click = Element::new(Some(A), "hlinkClick").with_ns_attr("r", "id", r_id);
+        if let Some(action) = action {
+            click = click.with_attr("action", action);
+        }
+        self.children
+            .push(click.with_child(Element::new(Some(A), "extLst").with_child(ext)));
         self
     }
 
