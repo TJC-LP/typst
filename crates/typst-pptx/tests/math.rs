@@ -520,6 +520,125 @@ fn adversarial_equations_stay_where_typst_set_them() {
         $ ∫ + ∑ + product_i^n = lim_n $\n";
     let deck = deck(source);
     let slide = deck.slide(1);
-    assert_eq!(equations(&slide).len(), 9, "{slide}");
+    // All but the one with a term in a size and a colour of its own.
+    assert_eq!(equations(&slide).len(), 8, "{slide}");
     assert!(!wrapped(&deck), "{:?}", deck.report.issues);
+}
+
+#[test]
+fn an_equation_in_a_link_stays_as_its_linked_glyphs() {
+    // In a line or on its own, its glyphs as text, each with the link.
+    let deck = deck(
+        "See #link(\"https://example.com\")[$x^2 + 1$] here.\n\
+         #link(\"https://example.org\")[$ a / b $]",
+    );
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    assert!(!slide.contains("mc:AlternateContent"), "{slide}");
+    let rels = deck.slide_rels(1);
+    for (glyph, url) in [('𝑥', "https://example.com"), ('𝑎', "https://example.org")]
+    {
+        let id = rels
+            .split("<Relationship ")
+            .find(|r| r.contains(&format!("Target=\"{url}\"")))
+            .and_then(|r| r.split("Id=\"").nth(1))
+            .and_then(|r| r.split('"').next())
+            .unwrap_or_else(|| panic!("no relationship to {url} in {rels}"));
+        let run = elements(&slide, "a:r")
+            .into_iter()
+            .find(|r| texts(r).contains(glyph))
+            .unwrap_or_else(|| panic!("no run {glyph} in {slide}"));
+        assert!(run.contains(&format!("<a:hlinkClick r:id=\"{id}\"")), "{run}");
+    }
+    let issue = deck.report.issues.iter().find(|i| i.kind == IssueKind::Math);
+    let issue = issue.unwrap_or_else(|| panic!("{:?}", deck.report.issues));
+    assert!(issue.message.contains("link"), "{}", issue.message);
+    // Outside a link, an equation is math.
+    let math = equation(&self::deck("$ x^2 $"));
+    assert!(!math.contains("hlinkClick"), "{math}");
+}
+
+#[test]
+fn text_styled_inside_an_equation_stays_as_typst_drew_it() {
+    // A term in another colour: Office Math sets an equation in one, so a
+    // display equation is a picture of it, as typst drew it.
+    let deck = deck("$ x + #text(fill: red)[y] = z^2 $");
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    assert_eq!(elements(&slide, "p:pic").len(), 1, "{slide}");
+    let issue = deck.report.issues.iter().find(|i| i.kind == IssueKind::Math);
+    let issue = issue.unwrap_or_else(|| panic!("{:?}", deck.report.issues));
+    assert!(issue.message.contains("colour"), "{}", issue.message);
+
+    // In a line: its glyphs, each in its own colour, as before.
+    let deck = deck_str(&format!("{PAGE}Text $x + #text(fill: red)[y]$ end."));
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    let red = elements(&slide, "a:r")
+        .into_iter()
+        .find(|r| texts(r).contains('y'))
+        .unwrap_or_else(|| panic!("no run y in {slide}"));
+    assert!(red.contains(r#"<a:srgbClr val="FF4136"/>"#), "{red}");
+    let x = elements(&slide, "a:r")
+        .into_iter()
+        .find(|r| texts(r).contains('𝑥'))
+        .unwrap_or_else(|| panic!("no run 𝑥 in {slide}"));
+    assert!(!x.contains("FF4136"), "{x}");
+
+    // A term at a size of its own: the equation is not set at that size.
+    let source = "#set page(width: 960pt, height: 540pt, margin: 48pt)\n\
+                  $ a + #text(size: 20pt)[b] = c $\n\
+                  $ a + b = c $";
+    let pptx = export(&compile_str(source));
+    package::assert_valid(&pptx.bytes, source);
+    let deck = Deck::new(pptx);
+    let slide = deck.slide(1);
+    // Only the plain equation is math, at the text's 11pt.
+    let math = equations(&slide);
+    assert_eq!(math.len(), 1, "{slide}");
+    assert_eq!(math_text(&math[0]), "𝑎+𝑏=𝑐");
+    for run in elements(&math[0], "m:r") {
+        assert!(run.contains(r#"sz="1100""#), "{run}");
+    }
+    assert!(!slide.contains(r#"sz="2000""#), "{slide}");
+    assert_eq!(elements(&slide, "p:pic").len(), 2, "{slide}");
+    let issue = deck.report.issues.iter().find(|i| i.kind == IssueKind::Math);
+    let issue = issue.unwrap_or_else(|| panic!("{:?}", deck.report.issues));
+    assert!(issue.message.contains("size"), "{}", issue.message);
+
+    // Styles Office Math has (bold, a math font's letters) stay math.
+    let math = equation(&self::deck("$ bold(A) + upright(B) + cal(C) + display(x) $"));
+    assert_eq!(math_text(&math), "𝑨+B+𝒞︀+𝑥");
+}
+
+#[test]
+fn a_numbered_equation_s_number_is_the_number_typst_set() {
+    // Text in another face in the equation is the equation's, not its
+    // number.
+    let deck = deck(
+        "#set math.equation(numbering: \"(1)\")\n\
+         $ v = 3 #text(font: \"Libertinus Serif\")[units] $\n\
+         $ w = 4 \"дм\" $\n\
+         #set math.equation(number-align: left)\n\
+         $ y = x^2 $",
+    );
+    let slide = deck.slide(1);
+    let all = deck.all_text();
+    for number in ["(1)", "(2)", "(3)"] {
+        let shape = support::shape_with(&slide, number);
+        assert!(!shape.contains("<a14:m"), "{shape}");
+        assert_eq!(all.matches(number).count(), 1, "{all}");
+    }
+    // Each word once: in the equation, not as a number of its own.
+    assert_eq!(all.matches("units").count(), 0, "{all}");
+    for shape in support::shapes(&slide) {
+        let text = texts(&shape);
+        assert!(!text.contains("units") && !text.contains("дм"), "{shape}");
+    }
+    // The second and third are math; the number left of the third.
+    let math = equations(&slide);
+    assert_eq!(math.len(), 2, "{slide}");
+    assert!(math_text(&math[0]).contains("дм"), "{}", math[0]);
+    let left = support::shape_with(&slide, "(3)");
+    assert!(left.contains(r#"algn="l""#), "{left}");
 }

@@ -672,6 +672,8 @@ struct FoundEquation {
     numbered: bool,
     /// The equation as OMML, or why it can't be.
     omml: Result<math::Omml, String>,
+    /// In a link: it stays as its glyphs, even a display equation.
+    linked: bool,
     /// A display equation's own paragraph scope.
     scope: Option<usize>,
     /// Where its runs start in `Walker::runs`.
@@ -1282,19 +1284,27 @@ impl Walker {
     ) -> usize {
         let none = typst::foundations::StyleChain::default();
         let block = eq.block.get(none);
-        let numbered = eq.numbering.get_ref(none).is_some();
-        let omml = math::convert(eq);
+        // Typst numbers only display equations.
+        let numbered = block && eq.numbering.get_ref(none).is_some();
+        // An equation in a link stays as its glyphs, which keep the link.
+        let linked = self.tags.iter().any(|t| t.link.is_some());
+        let omml = if linked {
+            Err("it is in a link, which its glyphs keep".to_string())
+        } else {
+            math::convert(eq)
+        };
         // A display equation OMML can't hold becomes a picture (see
         // `equation_end`); one in a line stays as its glyphs.
         if let Err(why) = &omml
-            && !block
+            && (!block || linked)
             && self.once(IssueKind::Math, location)
         {
             let why = why.clone();
+            let place = if block { "" } else { " in a line" };
             self.issue(
                 IssueKind::Math,
                 format!(
-                    "an equation in a line is exported as its glyphs, as PowerPoint text \
+                    "an equation{place} is exported as its glyphs, as PowerPoint text \
                      without typst's math layout: {why}"
                 ),
             );
@@ -1305,6 +1315,7 @@ impl Walker {
             block,
             numbered,
             omml,
+            linked,
             scope,
             runs: self.runs.len(),
             tag_y: at.y.to_pt(),
@@ -1321,7 +1332,9 @@ impl Walker {
     fn in_equation(&self) -> Option<usize> {
         let e = self.tags.iter().rev().find_map(|t| t.equation)?;
         let found = &self.equations[e];
-        ((found.omml.is_ok() || found.block) && found.page == self.page).then_some(e)
+        ((found.omml.is_ok() || (found.block && !found.linked))
+            && found.page == self.page)
+            .then_some(e)
     }
 
     /// The group a tag at `at` is in, if any, and whether that group is
@@ -1437,7 +1450,7 @@ impl Walker {
     fn equation_end(&mut self, e: usize, at: Point) {
         let wraps = self.wraps(e, at);
         let found = &mut self.equations[e];
-        if found.omml.is_err() && !found.block {
+        if found.omml.is_err() && (!found.block || found.linked) {
             return;
         }
         let omml = found.omml.clone();
@@ -1447,24 +1460,7 @@ impl Walker {
         let mut texts = std::mem::take(&mut found.texts);
         let from = found.runs.min(self.runs.len());
 
-        // A numbered equation's number: text in a text face, or the text
-        // typst set apart at the equation's end or start.
-        let mut number: BTreeSet<usize> =
-            texts.iter().filter(|t| numbered && !t.2).map(|t| t.0).collect();
-        if numbered && number.is_empty() && texts.len() >= 2 {
-            let em = texts.iter().map(|t| t.1.h).fold(0.0, f64::max) / 2.0;
-            let (last, first) = (&texts[texts.len() - 1], &texts[0]);
-            let right = texts[..texts.len() - 1]
-                .iter()
-                .map(|t| t.1.right())
-                .fold(f64::NEG_INFINITY, f64::max);
-            let left = texts[1..].iter().map(|t| t.1.x).fold(f64::INFINITY, f64::min);
-            if last.1.x - right > em {
-                number.insert(last.0);
-            } else if left - first.1.right() > em {
-                number.insert(first.0);
-            }
-        }
+        let number = if numbered { equation_number(&texts) } else { BTreeSet::new() };
         let number_extents: BTreeMap<usize, (Rect, bool)> = texts
             .iter()
             .filter(|t| number.contains(&t.0))
@@ -3384,6 +3380,40 @@ fn upright(ts: Transform) -> bool {
         && ts.ky.get().abs() < EPS
         && ts.sx.get() > EPS
         && ts.sy.get() > EPS
+}
+
+/// A numbered display equation's number, among the text it draws (each
+/// item's frame order, extent and where it is drawn): typst lays the
+/// number out apart and adds it to the equation's frame last, so it is the
+/// last text drawn, with the text right beside it on its baseline (a
+/// number in more than one face). Typst keeps it half an em or more away
+/// from the equation's own text, whatever face that text is in.
+fn equation_number(texts: &[(usize, Rect, bool, Drawn)]) -> BTreeSet<usize> {
+    let baseline = |t: &(usize, Rect, bool, Drawn)| t.3.1.transform(t.3.2).y.to_pt();
+    let size = |t: &(usize, Rect, bool, Drawn)| match &t.3.0 {
+        FrameItem::Text(text) => text.size.to_pt(),
+        _ => 0.0,
+    };
+    let Some(last) = texts.last() else {
+        return BTreeSet::new();
+    };
+    let mut span = last.1;
+    let mut number = BTreeSet::from([last.0]);
+    for t in texts.iter().rev().skip(1) {
+        let touching = t.1.right() >= span.x - 0.1 * size(t) && t.1.x <= span.right();
+        if !touching || (baseline(t) - baseline(last)).abs() > 0.01 {
+            break;
+        }
+        span = span.union(t.1);
+        number.insert(t.0);
+    }
+    // The equation's own text, if it has any, is apart from it.
+    let gap = 0.25 * size(last);
+    let apart = texts
+        .iter()
+        .filter(|t| !number.contains(&t.0))
+        .all(|t| t.1.right() <= span.x - gap || t.1.x >= span.right() + gap);
+    if apart && number.len() < texts.len() { number } else { BTreeSet::new() }
 }
 
 /// Whether `c` is a combining mark (an accent typst draws over a base).

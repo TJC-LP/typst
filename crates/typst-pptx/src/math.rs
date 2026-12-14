@@ -7,8 +7,9 @@
 //! and operators. Letters take the same styled characters typst draws
 //! (math italic for a variable, upright for text and operator names), so
 //! `PowerPoint` shows them as typst does. Content OMML has no place for (a
-//! box, an image, a set rule's show rule) makes [`convert`] fail with why:
-//! the equation then stays as the glyphs typst drew.
+//! box, an image, a set rule's show rule), or text styled apart from the
+//! rest (another colour, size or font), makes [`convert`] fail with why:
+//! the equation then stays as typst drew it.
 //!
 //! Each run (`m:r`) carries an empty `a:rPr`, which the writer fills with
 //! the run's size and colour.
@@ -83,6 +84,33 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
         on_baseline,
         breaks,
     })
+}
+
+/// Fails when `styles` set how some of an equation's text looks (its
+/// colour, size, font, weight, ...): its runs of Office Math all take the
+/// equation's one look, so the equation stays as typst drew it.
+fn local_text_style(styles: &Styles) -> Result<(), String> {
+    let local = StyleChain::new(styles);
+    let set = [
+        (local.has(TextElem::fill), "colour"),
+        (local.has(TextElem::size), "size"),
+        (local.has(TextElem::font), "font"),
+        (local.has(TextElem::weight) || local.has(TextElem::delta), "weight"),
+        (local.has(TextElem::style) || local.has(TextElem::emph), "style"),
+        (local.has(TextElem::stretch), "width"),
+        (local.has(TextElem::stroke), "stroke"),
+        (local.has(TextElem::tracking) || local.has(TextElem::spacing), "spacing"),
+        (local.has(TextElem::baseline), "baseline"),
+        (local.has(TextElem::deco), "decoration"),
+        (local.has(TextElem::case) || local.has(TextElem::smallcaps), "case"),
+    ];
+    match set.iter().find(|(has, _)| *has) {
+        Some((_, what)) => Err(format!(
+            "it sets the {what} of some of its text, which PowerPoint math sets as \
+             the equation's"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// One part of an equation, as OMML has it.
@@ -196,6 +224,7 @@ impl Reader {
             return Ok(());
         }
         if let Some(styled) = content.to_packed::<StyledElem>() {
+            local_text_style(&styled.styles)?;
             let styles = styles.chain(&styled.styles);
             let local = StyleChain::new(&styled.styles);
             let reader = if local.has(EquationElem::size) {
@@ -256,6 +285,7 @@ impl Reader {
             return self.row(&equation.body, styles);
         }
         if let Some(styled) = content.to_packed::<StyledElem>() {
+            local_text_style(&styled.styles)?;
             let styles = styles.chain(&styled.styles);
             return self.row(&styled.child, styles);
         }
