@@ -52,6 +52,7 @@ fixtures! {
     corpus_text_basics: "corpus/text_basics.typ",
     direct_computed_lengths: "direct/computed_lengths.typ",
     direct_text_boxes: "direct/text_boxes.typ",
+    flow_dashed_strokes: "flow/dashed_strokes.typ",
     flow_escapes: "flow/escapes.typ",
     flow_filled_block_banner: "flow/filled_block_banner.typ",
     flow_images: "flow/images.typ",
