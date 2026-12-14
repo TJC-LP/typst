@@ -1447,8 +1447,9 @@ impl Walker {
     /// display equation, in a paragraph of its own that covers what it
     /// drew. A numbered equation's number stays text, in a paragraph of its
     /// own. A display equation OMML can't hold becomes a picture, and one
-    /// in a line stays as its glyphs; so does one a show rule changed,
-    /// whose OMML, built from its content, would show something else.
+    /// in a line stays as its glyphs; so does one whose OMML, built from
+    /// its content, would show something else than typst drew (as a show
+    /// rule may make it).
     fn equation_end(&mut self, e: usize, at: Point) {
         let wraps = self.wraps(e, at);
         let found = &mut self.equations[e];
@@ -1462,7 +1463,20 @@ impl Walker {
         let mut texts = std::mem::take(&mut found.texts);
         let from = found.runs.min(self.runs.len());
 
-        let number = if numbered { equation_number(&texts) } else { BTreeSet::new() };
+        let mut number = if numbered { equation_number(&texts) } else { BTreeSet::new() };
+        // A number typst set against the equation (in a column too narrow
+        // for both), where the number found leaves other text than its
+        // content reads: the last text it draws beyond that.
+        if numbered && let Ok(omml) = &omml {
+            let others: Vec<_> =
+                texts.iter().filter(|t| !number.contains(&t.0)).cloned().collect();
+            if drawn_otherwise(omml, &others).is_some()
+                && let Some(k) = (1..texts.len())
+                    .find(|&k| drawn_otherwise(omml, &texts[..texts.len() - k]).is_none())
+            {
+                number = texts[texts.len() - k..].iter().map(|t| t.0).collect();
+            }
+        }
         let number_extents: BTreeMap<usize, (Rect, bool)> = texts
             .iter()
             .filter(|t| number.contains(&t.0))
@@ -1470,10 +1484,11 @@ impl Walker {
             .collect();
         texts.retain(|t| !number.contains(&t.0));
         // OMML built from its content shows what typst drew only if a show
-        // rule didn't change it.
+        // rule didn't change it. An equation typst broke across pages
+        // draws only part of it on this one.
         let omml = omml.and_then(|omml| match drawn_otherwise(&omml, &texts) {
-            Some(why) => Err(why),
-            None => Ok(omml),
+            Some(why) if self.page == page => Err(why),
+            _ => Ok(omml),
         });
 
         let drawn: Vec<RawRun> = self.runs.drain(from..).collect();
@@ -1519,7 +1534,8 @@ impl Walker {
         let omml = match omml {
             Ok(omml) => omml,
             Err(why) if !block => {
-                // An equation in a line that a show rule changed: its glyphs.
+                // An equation in a line its OMML would not show as typst drew
+                // it: its glyphs.
                 self.issue(
                     IssueKind::Math,
                     format!(
@@ -3404,9 +3420,9 @@ fn upright(ts: Transform) -> bool {
 }
 
 /// Why OMML built from an equation's content would not show what typst
-/// drew for it (`texts`), if it would not: a show rule changed the
-/// characters it draws (other text, more or fewer of it), or the colour of
-/// some of them, where `PowerPoint` sets the equation in one.
+/// drew for it (`texts`), if it would not: typst drew other characters
+/// (other text, more or fewer of it), as a show rule may make it, or some
+/// in another colour, where `PowerPoint` sets the equation in one.
 fn drawn_otherwise(
     omml: &math::Omml,
     texts: &[(usize, Rect, bool, Drawn)],
@@ -3426,15 +3442,39 @@ fn drawn_otherwise(
                 || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{200B}'..='\u{200D}')
                 || matches!(c, '\u{2060}'..='\u{2064}')
         };
-        let mut chars: Vec<char> = text.chars().filter(|&c| !invisible(c)).collect();
+        let dotless = |c: char| match c {
+            '𝚤' => 'ı',
+            '𝚥' => 'ȷ',
+            c => c,
+        };
+        let mut chars: Vec<char> =
+            text.chars().filter(|&c| !invisible(c)).map(dotless).collect();
         chars.sort_unstable();
         chars
     };
     let typst: String = items.iter().map(|item| item.text.as_str()).collect();
-    if shown(&typst) != shown(&omml.drawn) {
+    let mut drawn = shown(&typst);
+    let mut content = shown(&omml.drawn);
+    // Typst draws a dotless letter as its letter, upright, italic or bold,
+    // in the font's dotless form.
+    for (dotless, forms) in [('ı', ['i', '𝐢', '𝑖', '𝒊']), ('ȷ', ['j', '𝐣', '𝑗', '𝒋'])]
+    {
+        while let Some(i) = content.iter().position(|&c| c == dotless) {
+            let Some(k) = drawn
+                .iter()
+                .position(|&c| c == dotless)
+                .or_else(|| drawn.iter().position(|c| forms.contains(c)))
+            else {
+                break;
+            };
+            content.remove(i);
+            drawn.remove(k);
+        }
+    }
+    if drawn != content {
         return Some(format!(
-            "typst draws {:?} where its content reads {:?}: a show rule changes it, \
-             and PowerPoint math is built from its content",
+            "typst draws {:?}, but the PowerPoint math built from its content \
+             would read {:?}",
             clip_text(&typst),
             clip_text(&omml.drawn)
         ));
@@ -3453,7 +3493,8 @@ fn drawn_otherwise(
 /// number out apart and adds it to the equation's frame last, so it is the
 /// last text drawn, with the text right beside it on its baseline (a
 /// number in more than one face). Typst keeps it half an em or more away
-/// from the equation's own text, whatever face that text is in.
+/// from the equation's own text, whatever face that text is in, unless
+/// the column is too narrow for both (see `Walker::equation_end`).
 fn equation_number(texts: &[(usize, Rect, bool, Drawn)]) -> BTreeSet<usize> {
     let baseline = |t: &(usize, Rect, bool, Drawn)| t.3.1.transform(t.3.2).y.to_pt();
     let size = |t: &(usize, Rect, bool, Drawn)| match &t.3.0 {

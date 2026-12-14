@@ -678,7 +678,7 @@ fn an_equation_a_show_rule_changes_stays_as_typst_drew_it() {
         assert!(
             issues
                 .iter()
-                .any(|i| i.contains("picture") && i.contains("show rule")),
+                .any(|i| i.contains("picture") && i.contains("would read")),
             "{rule}: {issues:?}"
         );
     }
@@ -742,5 +742,97 @@ fn equations_typst_draws_as_their_content_reads_stay_math() {
          #show math.equation: it => box(inset: 2pt, it)\n$ sqrt(2) $",
     );
     assert_eq!(equations(&deck.slide(1)).len(), 3, "{}", deck.slide(1));
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+}
+
+#[test]
+fn set_rules_on_an_equation_s_elements_keep_it_as_typst_drew_it() {
+    // Office Math is built from the content, which doesn't hold set rules
+    // from outside the equation: where they change what typst draws (its
+    // delimiters, its fractions), the equation is a picture of it.
+    for source in [
+        "#set math.mat(delim: \"[\")\n$ mat(1, 2; 3, 4) $",
+        "#set math.mat(delim: none)\n$ mat(1, 2; 3, 4) $",
+        "#set math.vec(delim: \"[\")\n$ vec(a, b) $",
+        "#set math.cases(delim: \"[\")\n$ cases(1, 0) $",
+        "#set math.cases(reverse: true)\n$ cases(1, 0) $",
+        "#set math.frac(style: \"horizontal\")\n$ a/b + 1 $",
+        "#set math.frac(style: \"skewed\")\n$ a/b + 1 $",
+    ] {
+        let deck = self::deck(source);
+        let slide = deck.slide(1);
+        assert!(equations(&slide).is_empty(), "{source}: {slide}");
+        assert_eq!(elements(&slide, "p:pic").len(), 1, "{source}: {slide}");
+        let issues = math_issues(&deck);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("picture") && i.contains("would read")),
+            "{source}: {issues:?}"
+        );
+    }
+    // In a line: its glyphs.
+    let deck = self::deck("#set math.frac(style: \"skewed\")\nInline $a/b$ here.");
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    assert!(texts(&slide).contains('𝑎'), "{slide}");
+    // A skewed fraction its content asks for is math, its slash the one
+    // typst draws.
+    let deck = self::deck("$ frac(a, b, style: \"skewed\") $");
+    let math = equation(&deck);
+    assert!(math.contains("<m:type m:val=\"skw\"/>"), "{math}");
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+}
+
+#[test]
+fn equations_typst_draws_otherwise_but_alike_stay_math() {
+    // A dotless letter, which typst draws as its letter's dotless form.
+    let deck = self::deck(
+        "$ dotless.i + 1 $\n$ ı + dotless.j $\n\
+         $ bold(dotless.i) + upright(dotless.j) + bold(upright(dotless.i)) $",
+    );
+    assert_eq!(equations(&deck.slide(1)).len(), 3, "{}", deck.slide(1));
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+
+    // A number typst sets against its equation in a narrow column: the
+    // equation is math, the number text beside it.
+    let source = "#set page(width: 60pt, height: 200pt)\n\
+                  #set math.equation(numbering: \"(1)\")\n$ a + b $";
+    let pptx = export(&compile_str(source));
+    package::assert_valid(&pptx.bytes, source);
+    let deck = Deck::new(pptx);
+    let math = equation(&deck);
+    assert_eq!(math_text(&math), "𝑎+𝑏");
+    let number = support::shape_with(&deck.slide(1), "(1)");
+    assert!(!number.contains("<a14:m"), "{number}");
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+
+    // Across column widths where typst sets the number closer and closer
+    // to the equation.
+    for eq in ["a + b = c", "f(x) = 0", "a+b+c+d+e+f = g"] {
+        for width in (100..=360).step_by(8) {
+            let source = format!(
+                "#set page(width: {width}pt, height: 540pt, margin: 10pt)\n\
+                 #set text(size: 24pt)\n\
+                 #set math.equation(numbering: \"(1)\")\n$ {eq} $"
+            );
+            let deck = Deck::new(export(&compile_str(&source)));
+            let slide = deck.slide(1);
+            assert_eq!(equations(&slide).len(), 1, "{source}: {slide}");
+            assert_eq!(texts(&slide), "(1)", "{source}: {slide}");
+            assert!(math_issues(&deck).is_empty(), "{source}: {:?}", math_issues(&deck));
+        }
+    }
+
+    // An equation typst breaks across pages: math on its first, as
+    // before, not a picture of its first page's part.
+    let source = "#set page(width: 300pt, height: 120pt)\n\
+                  #show math.equation: set block(breakable: true)\n\
+                  #v(50pt)\n$ a \\ b \\ c \\ d \\ e \\ f \\ g \\ h \\ i $";
+    let pptx = export(&compile_str(source));
+    package::assert_valid(&pptx.bytes, source);
+    let deck = Deck::new(pptx);
+    assert!(deck.slide_count() >= 2);
+    assert_eq!(equations(&deck.slide(1)).len(), 1, "{}", deck.slide(1));
     assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
 }

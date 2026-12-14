@@ -63,7 +63,10 @@ impl Omml {
 pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
     // The equation's realized fields are on the element (typst
     // materializes them), so they read the same with any chain; the math
-    // styles (`bold`, `upright`, ...) come from the body's own styles.
+    // styles (`bold`, `upright`, ...) come from the body's own styles. Set
+    // rules outside it on its elements (a matrix's delimiters, ...) are
+    // not here: where they change what typst draws, the equation stays as
+    // typst drew it (see `crate::walk`).
     let empty = Styles::new();
     let styles = StyleChain::new(&empty);
     let block = equation.block.get(styles);
@@ -1033,9 +1036,12 @@ impl Node {
             Self::Align | Self::Space => {}
             Self::Frac { num, den, kind } => {
                 all(num, out);
-                // A slash between its parts, but no bar or line.
-                if matches!(*kind, "skw" | "lin") {
-                    out.push('/');
+                // A slash between its parts (typst's skewed one a fraction
+                // slash), but no bar or line.
+                match *kind {
+                    "skw" => out.push('\u{2044}'),
+                    "lin" => out.push('/'),
+                    _ => {}
                 }
                 all(den, out);
             }
