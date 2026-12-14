@@ -46,6 +46,10 @@ pub struct Omml {
     pub on_baseline: bool,
     /// Whether a line break splits it into rows.
     pub breaks: bool,
+    /// The characters `PowerPoint` draws for it, in its order: its text,
+    /// delimiters, operators and accents, without what it draws as lines
+    /// (a fraction's bar, a radical's overline).
+    pub drawn: String,
 }
 
 impl Omml {
@@ -78,11 +82,16 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
     let on_baseline = nodes
         .iter()
         .any(|node| !matches!(node, Node::Frac { .. } | Node::Align));
+    let mut drawn = String::new();
+    for node in &nodes {
+        node.drawn(&mut drawn);
+    }
     Ok(Omml {
         xml: serialize_fragment(&math),
         pieces: linear.pieces,
         on_baseline,
         breaks,
+        drawn,
     })
 }
 
@@ -1008,6 +1017,69 @@ impl Node {
                     pr = pr.with_child(prop("strikeTLBR", "1"));
                 }
                 m("borderBox").with_child(pr).with_child(arg("e", base))
+            }
+        }
+    }
+
+    /// Appends the characters `PowerPoint` draws for the node.
+    fn drawn(&self, out: &mut String) {
+        let all = |nodes: &[Node], out: &mut String| {
+            for node in nodes {
+                node.drawn(out);
+            }
+        };
+        match self {
+            Self::Run { text, .. } => out.push_str(text),
+            Self::Align | Self::Space => {}
+            Self::Frac { num, den, kind } => {
+                all(num, out);
+                // A slash between its parts, but no bar or line.
+                if matches!(*kind, "skw" | "lin") {
+                    out.push('/');
+                }
+                all(den, out);
+            }
+            Self::Scripts { base, sub, sup }
+            | Self::Limits { base, below: sub, above: sup } => {
+                all(base, out);
+                all(sub.as_deref().unwrap_or_default(), out);
+                all(sup.as_deref().unwrap_or_default(), out);
+            }
+            Self::Pre { base, sub, sup } => {
+                all(sub, out);
+                all(sup, out);
+                all(base, out);
+            }
+            Self::Nary { chr, sub, sup, body, .. } => {
+                out.push_str(chr);
+                all(sub.as_deref().unwrap_or_default(), out);
+                all(sup.as_deref().unwrap_or_default(), out);
+                all(body, out);
+            }
+            Self::Rad { degree, body } => {
+                all(degree.as_deref().unwrap_or_default(), out);
+                out.push('√');
+                all(body, out);
+            }
+            Self::Acc { chr, base } | Self::GroupChr { chr, base, .. } => {
+                all(base, out);
+                out.push(*chr);
+            }
+            Self::Bar { base, .. } | Self::Cancel { base, .. } => all(base, out),
+            Self::Delim { open, close, body } => {
+                out.push_str(open);
+                all(body, out);
+                out.push_str(close);
+            }
+            Self::Matrix(rows) => {
+                for cell in rows.iter().flatten() {
+                    all(cell, out);
+                }
+            }
+            Self::EqArr(rows) => {
+                for row in rows {
+                    all(row, out);
+                }
             }
         }
     }

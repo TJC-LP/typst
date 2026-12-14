@@ -642,3 +642,105 @@ fn a_numbered_equation_s_number_is_the_number_typst_set() {
     let left = support::shape_with(&slide, "(3)");
     assert!(left.contains(r#"algn="l""#), "{left}");
 }
+
+/// The Math issues of `deck`'s report.
+fn math_issues(deck: &Deck) -> Vec<String> {
+    deck.report
+        .issues
+        .iter()
+        .filter(|i| i.kind == IssueKind::Math)
+        .map(|i| i.message.clone())
+        .collect()
+}
+
+#[test]
+fn an_equation_a_show_rule_changes_stays_as_typst_drew_it() {
+    // A show rule that changes what an equation draws: Office Math built
+    // from its content would show something else, so a display equation
+    // is a picture of it, as typst drew it.
+    for rule in [
+        "#show math.frac: it => [replaced]\n$ a/b + c $",
+        "#show math.frac: it => $(it.num) \\/ (it.denom)$\n$ a/b + c $",
+        "#show \"x\": \"y\"\n$ x + 1 $",
+        "#show regex(\"[a-c]\"): \"z\"\n$ a + b $",
+        "#show sym.plus: sym.minus\n$ a + b $",
+        "#show math.root: it => [R]\n$ sqrt(x) + 1 $",
+        "#show math.attach: it => it.base\n$ x^2 + 1 $",
+        "#show math.equation: it => [EQ]\n$ a + b $",
+        "#show math.equation: it => it + [tail]\n$ a + b $",
+        "#show math.equation: math.bold\n$ a + b $",
+    ] {
+        let deck = self::deck(rule);
+        let slide = deck.slide(1);
+        assert!(equations(&slide).is_empty(), "{rule}: {slide}");
+        assert_eq!(elements(&slide, "p:pic").len(), 1, "{rule}: {slide}");
+        let issues = math_issues(&deck);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("picture") && i.contains("show rule")),
+            "{rule}: {issues:?}"
+        );
+    }
+
+    // In a line: its glyphs, as typst drew them.
+    let deck = self::deck(
+        "#show math.frac: it => [replaced]\nInline $a/b + c$ here.\n\n\
+         #show math.equation: it => it + [tail]\nAnd $d + e$ too.",
+    );
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    let text = texts(&slide);
+    assert!(text.contains("replaced") && !text.contains('𝑎'), "{text}");
+    assert!(text.contains("tail") && text.contains('𝑑'), "{text}");
+    let issues = math_issues(&deck);
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert!(issues.iter().all(|i| i.contains("glyphs")), "{issues:?}");
+
+    // Part of it in another colour: Office Math sets an equation in one.
+    let deck = self::deck("#show math.frac: set text(fill: red)\n$ a/b + c $");
+    let slide = deck.slide(1);
+    assert!(equations(&slide).is_empty(), "{slide}");
+    assert_eq!(elements(&slide, "p:pic").len(), 1, "{slide}");
+    let issues = math_issues(&deck);
+    assert!(issues.iter().any(|i| i.contains("colour")), "{issues:?}");
+}
+
+#[test]
+fn equations_typst_draws_as_their_content_reads_stay_math() {
+    // What typst draws for these is what their content reads: each is
+    // Office Math, without an issue.
+    let source = "$ x = (-b plus.minus sqrt(b^2 - 4 a c)) / (2 a) $\n\
+        $ sqrt(x) + root(3, y) $\n\
+        $ sum_(i=1)^n x_i = integral_0^1 f(x) dif x $\n\
+        $ lim_(x -> 0) x = 0 $\n\
+        $ mat(1, 2; 3, 4) + vec(a, b) + cases(1 & x > 0, 0) $\n\
+        $ hat(beta) + tilde(a) + overbrace(a + b, n) + cancel(z) $\n\
+        $ f'(x) + g''(x) $\n\
+        $ lr(( a/b ]) + abs(x) + norm(v) + floor(x) $\n\
+        $ \"if\" x > 0 \"then\" y $\n\
+        $ upright(A) + cal(C) + bold(v) + bb(R) $\n\
+        $ binom(n, k) + op(\"sinc\")(x) + sin x $\n\
+        $ a \\/ b + x^(1/2) + attach(Q, tl: 1, br: 2) $\n\
+        #set math.equation(numbering: \"(1)\")\n\
+        $ E = m c^2 $\n\
+        $ a &= b + c \\\n &= d $\n";
+    let deck = self::deck(source);
+    let found: usize = (1..=deck.slide_count())
+        .map(|n| equations(&deck.slide(n)).len())
+        .sum();
+    assert_eq!(found, 14);
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+
+    // Show rules that style or wrap an equation, or step a counter beside
+    // it, leave what it draws as it reads.
+    let deck = self::deck(
+        "#show math.equation: set text(fill: blue)\n$ a/b + c $\n\
+         #show math.equation: set text(font: \"New Computer Modern Math\")\n\
+         #show math.equation: it => { it; counter(\"eq\").step() }\n\
+         Inline $x^2$ here.\n\
+         #show math.equation: it => box(inset: 2pt, it)\n$ sqrt(2) $",
+    );
+    assert_eq!(equations(&deck.slide(1)).len(), 3, "{}", deck.slide(1));
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+}

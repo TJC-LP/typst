@@ -1446,7 +1446,9 @@ impl Walker {
     /// `PowerPoint` math, on the baseline of the line it is in, or, for a
     /// display equation, in a paragraph of its own that covers what it
     /// drew. A numbered equation's number stays text, in a paragraph of its
-    /// own. A display equation OMML can't hold becomes a picture.
+    /// own. A display equation OMML can't hold becomes a picture, and one
+    /// in a line stays as its glyphs; so does one a show rule changed,
+    /// whose OMML, built from its content, would show something else.
     fn equation_end(&mut self, e: usize, at: Point) {
         let wraps = self.wraps(e, at);
         let found = &mut self.equations[e];
@@ -1467,6 +1469,12 @@ impl Walker {
             .map(|t| (t.0, (t.1, t.2)))
             .collect();
         texts.retain(|t| !number.contains(&t.0));
+        // OMML built from its content shows what typst drew only if a show
+        // rule didn't change it.
+        let omml = omml.and_then(|omml| match drawn_otherwise(&omml, &texts) {
+            Some(why) => Err(why),
+            None => Ok(omml),
+        });
 
         let drawn: Vec<RawRun> = self.runs.drain(from..).collect();
         let (glyphs, mut rest): (Vec<RawRun>, Vec<RawRun>) = drawn
@@ -1510,6 +1518,19 @@ impl Walker {
             .collect();
         let omml = match omml {
             Ok(omml) => omml,
+            Err(why) if !block => {
+                // An equation in a line that a show rule changed: its glyphs.
+                self.issue(
+                    IssueKind::Math,
+                    format!(
+                        "an equation in a line is exported as its glyphs, as \
+                         PowerPoint text without typst's math layout: {why}"
+                    ),
+                );
+                self.runs.extend(glyphs.into_iter().chain(rest));
+                self.replay(shapes);
+                return;
+            }
             Err(why) => {
                 // A display equation OMML can't hold: a picture of it.
                 let Some(png) = self.render_equation(rect, items) else {
@@ -3380,6 +3401,51 @@ fn upright(ts: Transform) -> bool {
         && ts.ky.get().abs() < EPS
         && ts.sx.get() > EPS
         && ts.sy.get() > EPS
+}
+
+/// Why OMML built from an equation's content would not show what typst
+/// drew for it (`texts`), if it would not: a show rule changed the
+/// characters it draws (other text, more or fewer of it), or the colour of
+/// some of them, where `PowerPoint` sets the equation in one.
+fn drawn_otherwise(
+    omml: &math::Omml,
+    texts: &[(usize, Rect, bool, Drawn)],
+) -> Option<String> {
+    let items: Vec<&TextItem> = texts
+        .iter()
+        .filter_map(|t| match &t.3.0 {
+            FrameItem::Text(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    // What shows: not spaces, variation selectors or invisible operators,
+    // which neither draws.
+    let shown = |text: &str| -> Vec<char> {
+        let invisible = |c: char| {
+            c.is_whitespace()
+                || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{200B}'..='\u{200D}')
+                || matches!(c, '\u{2060}'..='\u{2064}')
+        };
+        let mut chars: Vec<char> = text.chars().filter(|&c| !invisible(c)).collect();
+        chars.sort_unstable();
+        chars
+    };
+    let typst: String = items.iter().map(|item| item.text.as_str()).collect();
+    if shown(&typst) != shown(&omml.drawn) {
+        return Some(format!(
+            "typst draws {:?} where its content reads {:?}: a show rule changes it, \
+             and PowerPoint math is built from its content",
+            clip_text(&typst),
+            clip_text(&omml.drawn)
+        ));
+    }
+    let mut fills = items.iter().map(|item| &item.fill);
+    let first = fills.next()?;
+    fills.any(|fill| fill != first).then(|| {
+        "typst draws some of it in another colour, which PowerPoint math sets as \
+         the equation's"
+            .to_string()
+    })
 }
 
 /// A numbered display equation's number, among the text it draws (each
