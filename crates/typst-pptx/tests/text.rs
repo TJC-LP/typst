@@ -148,6 +148,58 @@ fn hyperlinks_once_each() {
     assert!(text.contains("Before the link the guide after the link."), "{text}");
 }
 
+/// The relationship in `rels` that targets `target`: its id and its type.
+fn rel_to(rels: &str, target: &str) -> (String, String) {
+    let attr = |r: &str, name: &str| {
+        Some(r.split(&format!(" {name}=\"")).nth(1)?.split('"').next()?.to_string())
+    };
+    rels.split("<Relationship")
+        .find(|r| r.contains(&format!(" Target=\"{target}\"")))
+        .and_then(|r| Some((attr(r, "Id")?, attr(r, "Type")?)))
+        .unwrap_or_else(|| panic!("no relationship to {target} in {rels}"))
+}
+
+/// Links inside the document jump to the slide their target is on: by a
+/// label, back by a label, and back by a position on a page.
+#[test]
+fn links_inside_the_document_jump_to_slides() {
+    const SLIDE_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+    const JUMP: &str = r#"action="ppaction://hlinksldjump""#;
+    let deck = deck_fixture("flow/slide_links.typ");
+    assert!(
+        deck.report
+            .issues
+            .iter()
+            .all(|i| i.kind != typst_pptx::IssueKind::Link),
+        "{:?}",
+        deck.report.issues
+    );
+
+    for (n, links) in [
+        (1, &[("Results", "slide3.xml"), ("Next steps", "slide4.xml")][..]),
+        (3, &[("Back to the agenda", "slide1.xml")][..]),
+        (4, &[("Back to the agenda", "slide1.xml")][..]),
+    ] {
+        let slide = deck.slide(n);
+        let rels = deck.slide_rels(n);
+        assert_eq!(slide.matches(JUMP).count(), links.len(), "slide {n}: {slide}");
+        assert!(!rels.contains("TargetMode"), "slide {n}: {rels}");
+        for (text, target) in links {
+            let (id, kind) = rel_to(&rels, target);
+            assert_eq!(kind, SLIDE_REL, "{rels}");
+            for run in runs_of(&slide, text) {
+                assert!(
+                    run.contains(&format!(r#"<a:hlinkClick r:id="{id}" {JUMP}>"#)),
+                    "slide {n}, {text:?}: {run}"
+                );
+            }
+        }
+    }
+    // The slide without links has none.
+    assert!(!deck.slide(2).contains("<a:hlinkClick"), "{}", deck.slide(2));
+}
+
 /// A long paragraph stays one paragraph in a box as wide as typst set it,
 /// which `PowerPoint` wraps; every text box has a positive size.
 #[test]

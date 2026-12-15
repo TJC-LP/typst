@@ -34,6 +34,7 @@ pub fn create_smart_master(size_pt: Size) -> MasterSpec {
                         },
                         default_style: None,
                         // OOXML defaults: 7.2pt L/R, 3.6pt T/B
+                        levels: vec![],
                         inset_left_pt: 7.2,
                         inset_top_pt: 3.6,
                         inset_right_pt: 7.2,
@@ -52,6 +53,7 @@ pub fn create_smart_master(size_pt: Size) -> MasterSpec {
                         },
                         default_style: None,
                         // OOXML defaults: 7.2pt L/R, 3.6pt T/B
+                        levels: vec![],
                         inset_left_pt: 7.2,
                         inset_top_pt: 3.6,
                         inset_right_pt: 7.2,

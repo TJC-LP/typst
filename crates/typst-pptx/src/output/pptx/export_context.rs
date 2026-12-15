@@ -9,13 +9,13 @@ use super::template_types::{
     TemplateSource, ThemeSpec,
 };
 use crate::model::{
-    AssetHandle, DeckItem, DeckModel, DeckSlide, DeckTextBox, FontFace, NamedColor,
-    PlaceholderContent, PlannedPlaceholderFill, Rgb, Size, TableCell as ModelTableCell,
-    ThemeModel,
+    AssetHandle, DeckItem, DeckModel, DeckSlide, DeckTextBox, FontFace, Hyperlink,
+    NamedColor, PlaceholderContent, PlannedPlaceholderFill, Rgb, Size,
+    TableCell as ModelTableCell, ThemeModel,
 };
 use crate::output::ir::{
     Chart, Frame, Group, Item, Paragraph, Picture, PlaceholderFill, Shape, Slide, Table,
-    TableCell, TableHAlign, TableVAlign, TextBox, TextDirection,
+    TableCell, TableHAlign, TableVAlign, TextBox, TextDirection, TextRun,
 };
 
 pub(super) struct ExportContext {
@@ -47,6 +47,7 @@ impl ExportContext {
             .collect::<Result<Vec<_>>>()?;
         let (media, mut charts) = payloads.into_payload_vectors();
         unshare_charts(&mut slides, &mut charts);
+        drop_missing_slide_links(&mut slides);
 
         Ok(Self {
             size_pt: deck_size(package),
@@ -137,6 +138,50 @@ fn unshare_item_charts(
     }
 }
 
+/// Leaves off each link to a slide the deck doesn't have, which would point
+/// at no part; the run keeps its text.
+fn drop_missing_slide_links(slides: &mut [Slide]) {
+    let count = slides.len();
+    for slide in slides {
+        let fills = slide.fills.iter_mut().map(|fill| &mut fill.content);
+        for item in slide.items.iter_mut().chain(fills) {
+            item_runs(item, &mut |run| {
+                if let Some(Hyperlink::Slide { slide }) = run.hyperlink
+                    && !(1..=count).contains(&slide)
+                {
+                    run.hyperlink = None;
+                }
+            });
+        }
+    }
+}
+
+/// Calls `f` on each text run in `item`.
+fn item_runs(item: &mut Item, f: &mut impl FnMut(&mut TextRun)) {
+    let mut paragraphs = |paragraphs: &mut [Paragraph]| {
+        paragraphs.iter_mut().flat_map(|p| &mut p.runs).for_each(&mut *f);
+    };
+    match item {
+        Item::TextBox(text_box) => paragraphs(&mut text_box.paragraphs),
+        Item::Shape(shape) => {
+            if let Some(text) = &mut shape.paragraphs {
+                paragraphs(text);
+            }
+        }
+        Item::Table(table) => {
+            for cell in table.grid.iter_mut().flatten() {
+                paragraphs(&mut cell.paragraphs);
+            }
+        }
+        Item::Group(group) => {
+            for child in &mut group.items {
+                item_runs(child, f);
+            }
+        }
+        Item::Picture(_) | Item::Chart(_) | Item::FieldElement { .. } => {}
+    }
+}
+
 fn collect_slide_assets(
     slide: &DeckSlide,
     package: &PreparedPptxExport,
@@ -159,7 +204,11 @@ fn collect_item_assets(
     payloads: &mut AssetPayloads,
 ) -> Result<()> {
     match item {
-        DeckItem::TextBox(_) | DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
+        DeckItem::TextBox(textbox) => textbox
+            .fallback
+            .as_deref()
+            .map_or(Ok(()), |fallback| collect_item_assets(fallback, package, payloads)),
+        DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
         DeckItem::Picture { asset, .. } => ensure_media_payload(asset, package, payloads),
         DeckItem::Chart { asset, .. } => ensure_chart_payload(asset, package, payloads),
         DeckItem::Group { items } => {
@@ -392,7 +441,7 @@ fn slide_from_model(
 
     Ok(Slide {
         name: slide.name.clone(),
-        notes: None,
+        notes: slide.notes.clone(),
         items,
         layout,
         fills: slide
@@ -413,7 +462,14 @@ fn item_from_model(
 ) -> Result<Item> {
     match item {
         DeckItem::TextBox(textbox) => {
-            Ok(Item::TextBox(textbox_from_model(textbox, body_style_levels)))
+            let mut text_box = textbox_from_model(textbox, body_style_levels);
+            text_box.fallback = textbox
+                .fallback
+                .as_deref()
+                .map(|fallback| item_from_model(fallback, payloads, body_style_levels))
+                .transpose()?
+                .map(Box::new);
+            Ok(Item::TextBox(text_box))
         }
         DeckItem::Picture { asset, bounds, fit, .. } => {
             let media_id =
@@ -443,7 +499,7 @@ fn item_from_model(
         } => Ok(Item::Shape(Shape {
             frame: frame_from_rect(*bounds),
             kind: *kind,
-            stroke: *stroke,
+            stroke: stroke.clone(),
             fill: *fill,
             corner_radius_pt: *corner_radius_pt,
             paragraphs: (!paragraphs.is_empty())
@@ -552,6 +608,7 @@ fn placeholder_content_item_from_model(
             autostyle,
             autofit,
             insets: None,
+            fallback: None,
         })),
         PlaceholderContent::Table {
             grid,
@@ -607,6 +664,7 @@ fn textbox_from_model(
         autostyle: textbox.autostyle,
         autofit: textbox.autofit,
         insets: textbox.insets,
+        fallback: None,
     }
 }
 
@@ -727,8 +785,9 @@ mod tests {
     };
     use crate::model::{
         AssetStore, Bullet, BulletKind, DeckItem, DeckModel, DeckSlide, DeckTextBox,
-        ParaProps, Paragraph, Point, Rect, Size, TextRun, TextStyle,
+        Hyperlink, ParaProps, Paragraph, Point, Rect, Size, TextRun, TextStyle,
     };
+    use crate::output::ir::Item;
     use crate::output::pptx::export_package::{
         PreparedPptxExport, PreparedTemplateArtifacts,
     };
@@ -742,6 +801,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title and Content".to_string()),
+                notes: None,
                 fills: vec![crate::model::PlannedPlaceholderFill {
                     placeholder: "title".to_string(),
                     node_ids: Vec::new(),
@@ -753,6 +813,7 @@ mod tests {
                                 style: TextStyle::default(),
                                 hyperlink: None,
                                 is_line_break: false,
+                                math: None,
                             }],
                         },
                     ])),
@@ -781,6 +842,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title and Content".to_string()),
+                notes: None,
                 fills: vec![crate::model::PlannedPlaceholderFill {
                     placeholder: "title".to_string(),
                     node_ids: vec!["node-1".into()],
@@ -809,6 +871,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: None,
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::TextBox(DeckTextBox {
                     bounds: Rect::from_origin_size(
@@ -823,6 +886,7 @@ mod tests {
                             style: TextStyle::default(),
                             hyperlink: None,
                             is_line_break: false,
+                            math: None,
                         }],
                     }],
                     wrap: Some(true),
@@ -830,6 +894,7 @@ mod tests {
                     autostyle: false,
                     autofit: false,
                     insets: None,
+                    fallback: None,
                 })],
             }],
             assets: AssetStore::default(),
@@ -858,12 +923,62 @@ mod tests {
     }
 
     #[test]
+    fn export_context_leaves_off_links_to_missing_slides() {
+        // Slide links as a model can carry them, written as JSON: to the
+        // deck's second slide, kept; to a fifth, which it doesn't have,
+        // left off with the run's text kept.
+        let run = |text: &str, slide: usize| -> TextRun {
+            serde_json::from_value(serde_json::json!({
+                "text": text,
+                "hyperlink": { "slide": slide },
+            }))
+            .unwrap()
+        };
+        let slide = |runs: Vec<TextRun>| DeckSlide {
+            items: vec![DeckItem::TextBox(DeckTextBox::new(
+                Rect::from_origin_size(
+                    Point { x_pt: 72.0, y_pt: 96.0 },
+                    Size { w_pt: 240.0, h_pt: 60.0 },
+                ),
+                Vec::new(),
+                vec![Paragraph { props: ParaProps::default(), runs }],
+                Some(true),
+                None,
+                false,
+                false,
+            ))],
+            ..DeckSlide::default()
+        };
+        let model = DeckModel {
+            size: Size { w_pt: 960.0, h_pt: 540.0 },
+            slides: vec![slide(vec![run("Next", 2), run("Gone", 5)]), slide(vec![])],
+            assets: AssetStore::default(),
+            theme: None,
+            diagnostics: Vec::new(),
+        };
+        let context = ExportContext::from_model(&model).unwrap();
+        let Item::TextBox(text_box) = &context.slides[0].items[0] else {
+            panic!("a text box");
+        };
+        let links: Vec<_> = text_box.paragraphs[0]
+            .runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.hyperlink.clone()))
+            .collect();
+        assert_eq!(
+            links,
+            [("Next", Some(Hyperlink::Slide { slide: 2 })), ("Gone", None)]
+        );
+    }
+
+    #[test]
     fn export_context_from_prepared_export_uses_template_artifacts() {
         let model = DeckModel {
             size: Size { w_pt: 960.0, h_pt: 540.0 },
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title Slide".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: Vec::new(),
             }],
@@ -912,6 +1027,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title Slide".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: Vec::new(),
             }],
@@ -961,6 +1077,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Section Header".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::TextBox(DeckTextBox {
                     bounds: Rect::from_origin_size(
@@ -987,6 +1104,7 @@ mod tests {
                                 },
                                 hyperlink: None,
                                 is_line_break: false,
+                                math: None,
                             }],
                         },
                         Paragraph {
@@ -1006,6 +1124,7 @@ mod tests {
                                 },
                                 hyperlink: None,
                                 is_line_break: false,
+                                math: None,
                             }],
                         },
                     ],
@@ -1014,6 +1133,7 @@ mod tests {
                     autostyle: true,
                     autofit: true,
                     insets: None,
+                    fallback: None,
                 })],
             }],
             assets: AssetStore::default(),

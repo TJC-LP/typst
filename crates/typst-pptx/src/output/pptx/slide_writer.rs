@@ -6,15 +6,18 @@
 use std::collections::HashMap;
 
 use super::export_context::ExportContext;
-use crate::model::ShapeKind;
-use crate::output::ir::{Frame, Item, Picture, PlaceholderFill, Slide};
+use crate::model::{Hyperlink, ShapeKind};
+use crate::output::ir::{
+    Frame, Item, Paragraph, Picture, PlaceholderFill, Slide, TextRun,
+};
 use crate::output::ooxml::drawing_ml as a;
 use crate::output::ooxml::ids::{RelType, RelationshipManager, ShapeIdAllocator};
 use crate::output::ooxml::lower::{
-    PlaceholderTextStyleContext, TextBodyInsets, lower_item,
+    PlaceholderTextStyleContext, TextBodyInsets, has_math, lower_item,
     lower_picture_for_placeholder_with_type, lower_table_for_placeholder_with_type,
-    lower_textbox_for_placeholder_with_style,
+    lower_textbox_for_placeholder_with_style, slide_target,
 };
+use crate::output::ooxml::namespaces::uri;
 use crate::output::ooxml::presentation_ml as p;
 use crate::output::ooxml::{Element, pt_to_emu, serialize};
 
@@ -463,11 +466,24 @@ fn replace_field_guids(txbody_xml: &str, shape_id: u32) -> String {
 }
 
 /// Generate slide XML and relationships using OOXML AST.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(super) fn slide_xml_and_rels(
     slide: &Slide,
     deck: &ExportContext,
     shape_id_start: u32,
+) -> (String, String, u32) {
+    slide_xml_and_rels_with_notes(slide, deck, shape_id_start, None)
+}
+
+/// Generate slide XML and relationships using OOXML AST, with a
+/// relationship to the slide's notes slide, `notes` (a part name in
+/// `ppt/notesSlides/`), when it has one.
+#[allow(clippy::too_many_lines)]
+pub(super) fn slide_xml_and_rels_with_notes(
+    slide: &Slide,
+    deck: &ExportContext,
+    shape_id_start: u32,
+    notes: Option<&str>,
 ) -> (String, String, u32) {
     let layout_file = slide_layout_file(slide, deck);
 
@@ -528,15 +544,17 @@ pub(super) fn slide_xml_and_rels(
             background
         });
     for item in backgrounds {
-        let elem = lower_item(
-            item,
-            &mut shape_ids,
-            &mut rels,
-            &media_targets,
-            &chart_targets,
-            table_style_id,
-            body_style_levels,
-        );
+        let elem = with_math_fallback(&mut shape_ids, item, |item, ids| {
+            lower_item(
+                item,
+                ids,
+                &mut rels,
+                &media_targets,
+                &chart_targets,
+                table_style_id,
+                body_style_levels,
+            )
+        });
         sp_tree = sp_tree.with_child(elem);
     }
 
@@ -549,6 +567,7 @@ pub(super) fn slide_xml_and_rels(
         if matches!(fill.content, Item::FieldElement { .. }) {
             continue;
         }
+        let before = shape_ids.clone();
         let elem = render_ph_fill_ooxml(
             fill,
             &mut shape_ids,
@@ -559,6 +578,25 @@ pub(super) fn slide_xml_and_rels(
             table_style_id,
         );
         if let Some(e) = elem {
+            let e = if has_math(&e) {
+                let plain = PlaceholderFill {
+                    ph_name: fill.ph_name.clone(),
+                    content: without_math(&fill.content),
+                };
+                let mut ids = before;
+                render_ph_fill_ooxml(
+                    &plain,
+                    &mut ids,
+                    &mut rels,
+                    deck,
+                    slide,
+                    &media_targets,
+                    table_style_id,
+                )
+                .map_or(e.clone(), |fallback| alternate(e, fallback))
+            } else {
+                e
+            };
             sp_tree = sp_tree.with_child(e);
         }
     }
@@ -567,15 +605,17 @@ pub(super) fn slide_xml_and_rels(
 
     // Add regular items
     for item in foreground_items {
-        let elem = lower_item(
-            item,
-            &mut shape_ids,
-            &mut rels,
-            &media_targets,
-            &chart_targets,
-            table_style_id,
-            body_style_levels,
-        );
+        let elem = with_math_fallback(&mut shape_ids, item, |item, ids| {
+            lower_item(
+                item,
+                ids,
+                &mut rels,
+                &media_targets,
+                &chart_targets,
+                table_style_id,
+                body_style_levels,
+            )
+        });
         sp_tree = sp_tree.with_child(elem);
     }
 
@@ -584,11 +624,103 @@ pub(super) fn slide_xml_and_rels(
         .with_child(p::c_sld().with_child(sp_tree))
         .with_child(p::clr_map_ovr());
 
+    if let Some(part) = notes {
+        let file = part.trim_start_matches("ppt/notesSlides/");
+        rels.add(RelType::NotesSlide, format!("../notesSlides/{file}"), false);
+    }
+
     // Serialize
     let xml = serialize(&sld);
     let rels_xml = serialize(&rels.to_rels_element());
 
     (xml, rels_xml, shape_ids.current())
+}
+
+/// Lowers an item with `lower`. One that holds an equation goes in
+/// `mc:AlternateContent`, as `PowerPoint` writes it: the shape with its
+/// Office Math for readers that have Office 2010's (`a14`), and for others,
+/// with the same id, the box's picture of its equation if it has one, else
+/// the same shape with each equation's plain text.
+fn with_math_fallback(
+    ids: &mut ShapeIdAllocator,
+    item: &Item,
+    mut lower: impl FnMut(&Item, &mut ShapeIdAllocator) -> Element,
+) -> Element {
+    let before = ids.clone();
+    let elem = lower(item, ids);
+    if !has_math(&elem) {
+        return elem;
+    }
+    let mut again = before;
+    let picture = match item {
+        Item::TextBox(text_box) => text_box.fallback.as_deref(),
+        _ => None,
+    };
+    let fallback = match picture {
+        Some(picture) => lower(picture, &mut again),
+        None => lower(&without_math(item), &mut again),
+    };
+    alternate(elem, fallback)
+}
+
+/// `choice` for readers with Office 2010's math, `fallback` for others.
+fn alternate(choice: Element, fallback: Element) -> Element {
+    Element::new(Some("mc"), "AlternateContent")
+        .with_ns_attr("xmlns", "mc", uri::MARKUP_COMPATIBILITY)
+        .with_child(
+            Element::new(Some("mc"), "Choice")
+                .with_ns_attr("xmlns", "a14", uri::DRAWING_ML_2010)
+                .with_attr("Requires", "a14")
+                .with_child(choice),
+        )
+        .with_child(Element::new(Some("mc"), "Fallback").with_child(fallback))
+}
+
+/// The item with its equations as their plain text: each one's linear
+/// form, its scripts raised or lowered.
+fn without_math(item: &Item) -> Item {
+    fn strip(paragraphs: &mut [Paragraph]) {
+        for paragraph in paragraphs {
+            let runs = std::mem::take(&mut paragraph.runs);
+            paragraph.runs = runs.into_iter().flat_map(plain).collect();
+        }
+    }
+    fn plain(mut run: TextRun) -> Vec<TextRun> {
+        let Some(math) = run.math.take() else {
+            return vec![run];
+        };
+        if math.plain.is_empty() {
+            return vec![run];
+        }
+        math.plain
+            .into_iter()
+            .map(|piece| {
+                let mut out = run.clone();
+                out.text = piece.text;
+                out.style.baseline = piece.baseline;
+                out
+            })
+            .collect()
+    }
+    let mut item = item.clone();
+    match &mut item {
+        Item::TextBox(tb) => strip(&mut tb.paragraphs),
+        Item::Shape(shape) => {
+            if let Some(paragraphs) = &mut shape.paragraphs {
+                strip(paragraphs);
+            }
+        }
+        Item::Table(table) => {
+            for cell in table.grid.iter_mut().flatten() {
+                strip(&mut cell.paragraphs);
+            }
+        }
+        Item::Group(group) => {
+            group.items = group.items.iter().map(without_math).collect();
+        }
+        Item::Picture(_) | Item::Chart(_) | Item::FieldElement { .. } => {}
+    }
+    item
 }
 
 /// The file of the master's layout `index`: on a template, the part the
@@ -776,6 +908,11 @@ fn pre_register_image_rels(
     for item in &slide.items {
         match item {
             Item::Picture(pic) => add(pic),
+            Item::TextBox(text_box) => {
+                if let Some(Item::Picture(pic)) = text_box.fallback.as_deref() {
+                    add(pic);
+                }
+            }
             Item::Group(group) => {
                 for child in &group.items {
                     if let Item::Picture(pic) = child {
@@ -793,8 +930,14 @@ fn pre_register_hyperlink_rels(slide: &Slide, rels: &mut RelationshipManager) {
         if let Item::TextBox(tb) = item {
             for para in &tb.paragraphs {
                 for run in &para.runs {
-                    if let Some(url) = &run.hyperlink {
-                        rels.add(RelType::Hyperlink, url.clone(), true);
+                    match &run.hyperlink {
+                        Some(Hyperlink::Url(url)) => {
+                            rels.add(RelType::Hyperlink, url.clone(), true);
+                        }
+                        Some(Hyperlink::Slide { slide }) => {
+                            rels.add(RelType::Slide, slide_target(*slide), false);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1095,6 +1238,7 @@ mod tests {
                 h_pt: 20.0,
             },
             default_style: None,
+            levels: vec![],
             inset_left_pt: 0.0,
             inset_top_pt: 0.0,
             inset_right_pt: 0.0,
@@ -1168,6 +1312,7 @@ mod tests {
                         style: TextStyle::default(),
                         hyperlink: None,
                         is_line_break: false,
+                        math: None,
                     }],
                 }],
                 wrap: true,
@@ -1176,6 +1321,7 @@ mod tests {
                 autostyle: false,
                 autofit: false,
                 insets: None,
+                fallback: None,
             })],
             layout: None,
             fills: vec![],
@@ -1203,8 +1349,11 @@ mod tests {
                     runs: vec![TextRun {
                         text: "Link".to_string(),
                         style: TextStyle::default(),
-                        hyperlink: Some("https://example.com".to_string()),
+                        hyperlink: Some(Hyperlink::Url(
+                            "https://example.com".to_string(),
+                        )),
                         is_line_break: false,
+                        math: None,
                     }],
                 }],
                 wrap: true,
@@ -1213,6 +1362,7 @@ mod tests {
                 autostyle: false,
                 autofit: false,
                 insets: None,
+                fallback: None,
             })],
             layout: None,
             fills: vec![],
@@ -1251,6 +1401,7 @@ mod tests {
                         bullet_font: None,
                         bullet_auto_num: None,
                     }),
+                    levels: vec![],
                     inset_left_pt: 9.0,
                     inset_top_pt: 4.0,
                     inset_right_pt: 9.5,
@@ -1298,6 +1449,7 @@ mod tests {
                     idx: 12,
                     frame: Frame { x_pt: 720.0, y_pt: 500.0, w_pt: 120.0, h_pt: 18.0 },
                     default_style: None,
+                    levels: vec![],
                     inset_left_pt: 0.0,
                     inset_top_pt: 0.0,
                     inset_right_pt: 0.0,
@@ -1390,6 +1542,7 @@ mod tests {
                         idx: 0,
                         frame: Frame { x_pt: 50.0, y_pt: 200.0, w_pt: 700.0, h_pt: 80.0 },
                         default_style: None,
+                        levels: vec![],
                         inset_left_pt: 0.0,
                         inset_top_pt: 0.0,
                         inset_right_pt: 0.0,
@@ -1407,6 +1560,7 @@ mod tests {
                             h_pt: 20.0,
                         },
                         default_style: None,
+                        levels: vec![],
                         inset_left_pt: 0.0,
                         inset_top_pt: 0.0,
                         inset_right_pt: 0.0,
@@ -1424,6 +1578,7 @@ mod tests {
                             h_pt: 20.0,
                         },
                         default_style: None,
+                        levels: vec![],
                         inset_left_pt: 0.0,
                         inset_top_pt: 0.0,
                         inset_right_pt: 0.0,
@@ -1436,6 +1591,7 @@ mod tests {
                         idx: 12,
                         frame: Frame { x_pt: 40.0, y_pt: 510.0, w_pt: 360.0, h_pt: 20.0 },
                         default_style: None,
+                        levels: vec![],
                         inset_left_pt: 0.0,
                         inset_top_pt: 0.0,
                         inset_right_pt: 0.0,
@@ -1715,6 +1871,7 @@ mod tests {
             idx: 1,
             frame: Frame { x_pt: 50.0, y_pt: 100.0, w_pt: 700.0, h_pt: 350.0 },
             default_style: None,
+            levels: vec![],
             inset_left_pt: 0.0,
             inset_top_pt: 0.0,
             inset_right_pt: 0.0,
@@ -1920,6 +2077,7 @@ mod tests {
             idx: 1,
             frame: Frame { x_pt: 50.0, y_pt: 100.0, w_pt: 700.0, h_pt: 350.0 },
             default_style: None,
+            levels: vec![],
             inset_left_pt: 0.0,
             inset_top_pt: 0.0,
             inset_right_pt: 0.0,
@@ -2003,6 +2161,7 @@ mod tests {
                     idx: 11,
                     frame: Frame { x_pt: 10.0, y_pt: 500.0, w_pt: 120.0, h_pt: 18.0 },
                     default_style: None,
+                    levels: vec![],
                     inset_left_pt: 0.0,
                     inset_top_pt: 0.0,
                     inset_right_pt: 0.0,
@@ -2080,6 +2239,7 @@ mod tests {
                     idx: 11,
                     frame: Frame { x_pt: 10.0, y_pt: 500.0, w_pt: 120.0, h_pt: 18.0 },
                     default_style: None,
+                    levels: vec![],
                     inset_left_pt: 0.0,
                     inset_top_pt: 0.0,
                     inset_right_pt: 0.0,

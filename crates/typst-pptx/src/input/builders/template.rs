@@ -103,6 +103,8 @@ pub fn convert_parsed_master(parsed: &ParsedTemplate) -> Result<MasterSpec> {
                             &ctx.resolve_placeholder_frame(ph),
                         )),
                         default_style,
+                        levels: resolve_body_style_levels(ph.list_style.as_ref(), theme)
+                            .unwrap_or_default(),
                         inset_left_pt: ph.inset_left_pt,
                         inset_top_pt: ph.inset_top_pt,
                         inset_right_pt: ph.inset_right_pt,

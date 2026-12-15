@@ -8,7 +8,9 @@
 //! The `From` impls bridge the two representations.
 
 use super::Pt;
-use crate::model::{BaselineShift, Bullet, CellBorders, ParaAlign, Rgb, VAlign};
+use crate::model::{
+    BaselineShift, Bullet, CellBorders, Hyperlink, ParaAlign, Rgb, VAlign,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
@@ -62,9 +64,12 @@ pub struct Paragraph {
 pub struct TextRun {
     pub text: String,
     pub style: TextStyle,
-    pub hyperlink: Option<String>,
+    pub hyperlink: Option<Hyperlink>,
     /// Whether this run represents a line break (renders as `<a:br/>` in PPTX)
     pub is_line_break: bool,
+    /// An equation as `PowerPoint` math (renders as `<a14:m>`); `text` is
+    /// its linear form.
+    pub math: Option<crate::model::MathZone>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -136,6 +141,7 @@ impl From<&crate::model::TextRun> for TextRun {
             style: TextStyle::from(&run.style),
             hyperlink: run.hyperlink.clone(),
             is_line_break: run.is_line_break,
+            math: run.math.clone(),
         }
     }
 }

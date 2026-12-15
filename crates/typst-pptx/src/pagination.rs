@@ -235,6 +235,7 @@ pub fn paginate(
         .map(|k| DeckSlide {
             name: slide.name.clone(),
             layout_name: slide.layout_name.clone(),
+            notes: if k == 0 { slide.notes.clone() } else { None },
             fills: slide
                 .fills
                 .iter()
@@ -432,6 +433,7 @@ mod tests {
         DeckSlide {
             name: None,
             layout_name: Some("Layout".into()),
+            notes: None,
             fills,
             items,
         }

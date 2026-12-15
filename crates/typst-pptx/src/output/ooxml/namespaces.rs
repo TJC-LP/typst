@@ -46,6 +46,14 @@ pub mod uri {
     /// Chart graphic data URI
     pub const CHART_GRAPHIC_DATA: &str =
         "http://schemas.openxmlformats.org/drawingml/2006/chart";
+    /// `DrawingML` 2010 extensions URI (`a14`: a paragraph's equations)
+    pub const DRAWING_ML_2010: &str =
+        "http://schemas.microsoft.com/office/drawing/2010/main";
+    /// Office Math URI (`m`)
+    pub const MATH: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+    /// Markup compatibility URI (`mc`)
+    pub const MARKUP_COMPATIBILITY: &str =
+        "http://schemas.openxmlformats.org/markup-compatibility/2006";
     /// `DrawingML` 2014 extensions URI
     pub const DRAWING_ML_2014: &str =
         "http://schemas.microsoft.com/office/drawing/2014/main";
@@ -83,6 +91,9 @@ pub mod rel_type {
     /// Table styles relationship
     pub const TABLE_STYLES: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles";
+    /// Notes slide relationship
+    pub const NOTES_SLIDE: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
     /// Chart relationship
     pub const CHART: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";

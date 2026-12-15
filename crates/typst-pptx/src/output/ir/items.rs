@@ -62,6 +62,9 @@ pub struct TextBox {
     pub autofit: bool,
     /// Text insets; `None` keeps OOXML's defaults.
     pub insets: Option<crate::model::CellMargins>,
+    /// What readers without Office Math show instead, when the box holds an
+    /// equation: a picture of it.
+    pub fallback: Option<Box<Item>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

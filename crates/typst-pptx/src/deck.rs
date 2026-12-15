@@ -16,6 +16,10 @@
 //! bullet: the marker's character and font at the list's level, the bullet
 //! where typst drew the marker and the text where typst drew the text.
 //!
+//! An equation is `PowerPoint` math in its paragraph's text; a display
+//! equation is a centred paragraph in a box of its own, which readers
+//! without Office Math show as a picture of the equation as typst drew it.
+//!
 //! On a template, the text of a labelled placeholder the slide's layout has
 //! goes into that placeholder instead ([`placeholder_fills`]): the layout
 //! places it, `PowerPoint` wraps it, and only the formatting that differs
@@ -32,9 +36,9 @@ use crate::fit::{self, Fit};
 use crate::model::{
     AssetHandle, AssetKind, AssetRef, AssetStore, BaselineShift, BorderSide, Bullet,
     BulletKind, CellBorders, CellMargins, ChartAssetSource, DeckItem, DeckModel,
-    DeckSlide, DeckTextBox, EmbeddedMedia, Fill, ImageFit, ParaAlign, ParaProps,
-    Paragraph, PlaceholderContent, PlannedPlaceholderFill, Point, Rgb, ShapeKind, Size,
-    Stroke, TableCell, TextRun, TextStyle, VAlign,
+    DeckSlide, DeckTextBox, EmbeddedMedia, Fill, Hyperlink, ImageFit, ParaAlign,
+    ParaProps, Paragraph, PlaceholderContent, PlannedPlaceholderFill, Point, Rgb,
+    ShapeKind, Size, Stroke, TableCell, TextRun, TextStyle, VAlign,
 };
 use crate::number;
 use crate::output::pptx::{
@@ -43,7 +47,7 @@ use crate::output::pptx::{
 };
 use crate::pagination;
 use crate::report::{Issue, IssueKind, RegionReport, Report, SlideReport};
-use crate::style::{self, Rect, Script};
+use crate::style::{self, Link, Rect, Script};
 use crate::walk::{
     CellRead, ChartRead, Graphic, Marker, PageRead, Para, Region, Run, TableRead,
     clip_text,
@@ -73,6 +77,8 @@ pub(crate) fn build(
     });
     let mut assets = Assets::default();
     let mut slides: Vec<DeckSlide> = vec![];
+    // Each page's first slide, by page number from 1.
+    let mut first_slides: Vec<usize> = vec![];
     let fitted = crate::output::pptx::templates::slide_size(size);
     let mut size_noted = false;
     for page in pages {
@@ -271,12 +277,22 @@ pub(crate) fn build(
         beside.extend(boxes.iter().filter_map(|(group, _)| lines_rect(group)));
         for (group, direct) in boxes {
             let order = group.iter().map(|p| p.order).max().unwrap_or(0);
-            let text_box = match direct {
+            let mut text_box = match direct {
                 Some(spec) => {
                     direct_text_box(&group, spec, template, page.number, &mut issues)
                 }
                 None => text_box(&group, page.number, size, &beside, &mut issues),
             };
+            // A display equation's box: for readers without Office Math, the
+            // equation as typst drew it.
+            if let [p] = group.as_slice()
+                && let Some(i) =
+                    p.lines.iter().flat_map(|l| &l.runs).find_map(|r| r.picture)
+                && let Some((rect, png)) = page.equation_pictures.get(i)
+            {
+                text_box.fallback =
+                    Some(Box::new(assets.image("png", png.clone(), *rect)));
+            }
             slide_report.text_boxes += 1;
             slide_report.paragraphs += group.len();
             slide_report.lines += group.iter().map(|p| p.lines.len()).sum::<usize>();
@@ -294,6 +310,7 @@ pub(crate) fn build(
         let slide = DeckSlide {
             name: None,
             layout_name: page.layout,
+            notes: page.notes,
             fills,
             items: items.into_iter().map(|(_, item)| item).collect(),
         };
@@ -302,6 +319,7 @@ pub(crate) fn build(
         // The page's first slide, now that pages before it may have
         // continued on more slides than one.
         let first = slides.len() + 1;
+        first_slides.push(first);
         for issue in &mut issues {
             issue.slide = first;
         }
@@ -318,6 +336,7 @@ pub(crate) fn build(
         slides.extend(more);
         report.issues.extend(issues);
     }
+    link_slides(&mut slides, &first_slides);
     let model = DeckModel {
         size,
         slides,
@@ -365,8 +384,15 @@ impl Assets {
                 DeckItem::Shape {
                     bounds: model_rect(rect),
                     kind,
-                    stroke: stroke
-                        .map(|(width_pt, color)| Stroke { width_pt, color: Some(color) }),
+                    stroke: stroke.map(|outline| {
+                        let (dash, cap) = outline.dash.unzip();
+                        Stroke {
+                            width_pt: outline.width,
+                            color: Some(outline.color),
+                            dash,
+                            cap,
+                        }
+                    }),
                     fill: fill.map(|color| Fill { color: Some(color) }),
                     corner_radius_pt: corner_radius,
                     paragraphs: vec![],
@@ -375,30 +401,35 @@ impl Assets {
             }
             Graphic::Picture { rect, ext, bytes, .. } => {
                 report.pictures += 1;
-                let hash = typst::utils::hash128(&bytes);
-                let asset = self
-                    .handles
-                    .entry(hash)
-                    .or_insert_with(|| {
-                        let handle = AssetHandle::from(format!("image-{hash:032x}"));
-                        self.store.push(AssetRef {
-                            handle: handle.clone(),
-                            kind: AssetKind::Image,
-                            source_path: None,
-                            resolved_source_path: None,
-                            embedded: Some(EmbeddedMedia { ext: ext.to_string(), bytes }),
-                            chart_source: None,
-                        });
-                        handle
-                    })
-                    .clone();
-                DeckItem::Picture {
-                    asset,
-                    bounds: model_rect(rect),
-                    fit: ImageFit::Stretch,
-                    embedded: None,
-                }
+                self.image(ext, bytes, rect)
             }
+        }
+    }
+
+    /// A picture, sharing an asset with the same image drawn before.
+    fn image(&mut self, ext: &str, bytes: Vec<u8>, rect: Rect) -> DeckItem {
+        let hash = typst::utils::hash128(&bytes);
+        let asset = self
+            .handles
+            .entry(hash)
+            .or_insert_with(|| {
+                let handle = AssetHandle::from(format!("image-{hash:032x}"));
+                self.store.push(AssetRef {
+                    handle: handle.clone(),
+                    kind: AssetKind::Image,
+                    source_path: None,
+                    resolved_source_path: None,
+                    embedded: Some(EmbeddedMedia { ext: ext.to_string(), bytes }),
+                    chart_source: None,
+                });
+                handle
+            })
+            .clone();
+        DeckItem::Picture {
+            asset,
+            bounds: model_rect(rect),
+            fit: ImageFit::Stretch,
+            embedded: None,
         }
     }
 }
@@ -465,6 +496,8 @@ struct Prepared {
     text_box: Option<usize>,
     placeholder: Option<String>,
     snippet: String,
+    /// A display equation's paragraph: centred, in a box of its own.
+    display: bool,
 }
 
 /// Prepares a paragraph: trims it, sizes sub- and superscripts, finds its
@@ -595,10 +628,17 @@ fn prepare(para: &Para, slide: usize, issues: &mut Vec<Issue>) -> Vec<Prepared> 
     let stretched = lines[..lines.len() - 1]
         .iter()
         .any(|l| space_stretch(l).is_some_and(|s| s.abs() >= 0.01 * l.size));
+    // A display equation is centred on typst's centre line, as `PowerPoint`
+    // centres its math paragraph.
+    let display = lines
+        .iter()
+        .flat_map(|l| &l.runs)
+        .any(|r| r.omml.as_ref().is_some_and(|m| m.display));
     let align = match (
         &marker,
         alignment(&extents, para.container, para.justify, stretched, size),
     ) {
+        _ if display => ParaAlign::Center,
         (Some(_), ParaAlign::Justify) => ParaAlign::Justify,
         (Some(_), _) => ParaAlign::Left,
         (None, align) => align,
@@ -711,6 +751,7 @@ fn prepare(para: &Para, slide: usize, issues: &mut Vec<Issue>) -> Vec<Prepared> 
             text_box: para.text_box,
             placeholder: para.placeholder.clone(),
             snippet: snippet.clone(),
+            display,
         });
     }
     out
@@ -905,10 +946,10 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
             for (k, slot) in
                 row.iter_mut().enumerate().take(last_column).skip(cell.column)
             {
-                // An edge typst drew no stroke on has no line.
-                let none = BorderSide { width_pt: 0.0, color: None };
-                let side =
-                    |on: bool, b: Option<BorderSide>| on.then(|| b.unwrap_or(none));
+                // An edge typst drew no stroke on has no line (no width).
+                let side = |on: bool, b: &Option<BorderSide>| {
+                    on.then(|| b.clone().unwrap_or_default())
+                };
                 // A merged cell is drawn with its first cell's properties
                 // (the `gridSpan`/`rowSpan` one): that cell holds all four
                 // of the merged cell's edges, its right and bottom ones too,
@@ -916,10 +957,10 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
                 // The covered cells keep the edges they lie on.
                 let first = k == cell.column && r == cell.row;
                 let borders = CellBorders {
-                    left: side(k == cell.column, cell.borders.left),
-                    right: side(first || k + 1 == last_column, cell.borders.right),
-                    top: side(r == cell.row, cell.borders.top),
-                    bottom: side(first || r + 1 == last_row, cell.borders.bottom),
+                    left: side(k == cell.column, &cell.borders.left),
+                    right: side(first || k + 1 == last_column, &cell.borders.right),
+                    top: side(r == cell.row, &cell.borders.top),
+                    bottom: side(first || r + 1 == last_row, &cell.borders.bottom),
                 };
                 *slot = TableCell {
                     fill: cell.fill,
@@ -965,6 +1006,8 @@ fn cell_paragraphs(cell: &CellRead, paras: &[&Prepared]) -> Vec<Paragraph> {
     let own = Expected {
         first: None,
         levels: &[],
+        own: &[],
+        starts: None,
         list_style: false,
         unscale: false,
         base: None,
@@ -1327,6 +1370,15 @@ fn fit_lines(paras: &[&Prepared]) -> Vec<fit::Line> {
 struct Expected<'a> {
     first: Option<&'a PlaceholderDefaultStyle>,
     levels: &'a [BodyLevelStyle],
+    /// The placeholder's own list levels, from its layout: where one sets a
+    /// bullet or none, `PowerPoint` takes it over the master's level.
+    own: &'a [BodyLevelStyle],
+    /// Where each of the fill's lists starts (its leftmost item, by the
+    /// outermost list), for a list item that keeps typst's indents: its
+    /// margin counts from there, so a nested item stays nested and a list
+    /// beside another doesn't. `None` (a table cell's text) counts from
+    /// each item.
+    starts: Option<Vec<(Location, f64)>>,
     /// Whether the fill takes the template's list style: when not, its
     /// bullets are written as typst drew them.
     list_style: bool,
@@ -1349,29 +1401,76 @@ impl<'a> Expected<'a> {
         Self {
             first: spec.default_style.as_ref(),
             levels,
+            own: &spec.levels,
+            starts: Some(vec![]),
             list_style,
             unscale: true,
             base: None,
         }
     }
 
+    /// Whether the template draws a marker at list level `index` (0 the
+    /// first): the placeholder's own level where it sets a bullet or none,
+    /// else the master's body level, else (the first level, with neither)
+    /// the placeholder's style.
+    fn marks(&self, index: usize) -> bool {
+        match self.own_level(index).or_else(|| self.levels.get(index)) {
+            Some(l) => {
+                !l.bullet_none && (l.bullet_char.is_some() || l.bullet_auto_num.is_some())
+            }
+            None => {
+                index == 0
+                    && self.first.is_some_and(|s| {
+                        s.bullet_char.is_some() || s.bullet_auto_num.is_some()
+                    })
+            }
+        }
+    }
+
+    /// The placeholder's own list level `index` where it sets a bullet or
+    /// none.
+    fn own_level(&self, index: usize) -> Option<&'a BodyLevelStyle> {
+        self.own.get(index).filter(|l| {
+            l.bullet_none || l.bullet_char.is_some() || l.bullet_auto_num.is_some()
+        })
+    }
+
     fn paragraphs(&self, paras: &[&Prepared]) -> Vec<Paragraph> {
-        let this = Expected { base: base_face(paras), ..self.clone() };
+        let starts = self.starts.as_ref().map(|_| {
+            let mut starts: Vec<(Location, f64)> = vec![];
+            for p in paras.iter().filter(|p| p.bullet.is_some()) {
+                let Some(root) = p.list_root else { continue };
+                match starts.iter_mut().find(|(r, _)| *r == root) {
+                    Some((_, left)) => *left = left.min(p.left),
+                    None => starts.push((root, p.left)),
+                }
+            }
+            starts
+        });
+        let this = Expected { base: base_face(paras), starts, ..self.clone() };
         let mut out: Vec<Paragraph> = paras.iter().map(|p| this.paragraph(p)).collect();
         number_from(&mut out, paras.iter().copied());
         out
     }
 
     fn paragraph(&self, p: &Prepared) -> Paragraph {
-        let level = p.level.unwrap_or(0) as usize;
-        let runs = flowing_runs(p, |run| self.run(run, level));
-        let level = self.levels.get(level);
+        let index = p.level.unwrap_or(0) as usize;
+        let runs = flowing_runs(p, |run| self.run(run, index));
+        let level = self.levels.get(index);
+        // Whether the template draws a marker at the item's level: where it
+        // doesn't (its layout says `a:buNone`), the item keeps typst's
+        // marker and indents, as `PowerPoint` would otherwise show none.
+        let marks = self.marks(index);
         let bullet = p.bullet.clone().map(|mut bullet| {
             let inherited = self.list_style
+                && marks
                 && bullet.kind == BulletKind::Unordered
-                && bullet.char_override.is_some_and(|c| {
-                    self.first.and_then(|s| s.bullet_char) == Some(c)
-                        || level.and_then(|l| l.bullet_char) == Some(c)
+                && bullet.char_override.is_some_and(|c| match self.own_level(index) {
+                    Some(own) => own.bullet_char == Some(c),
+                    None => {
+                        (index == 0 && self.first.and_then(|s| s.bullet_char) == Some(c))
+                            || level.and_then(|l| l.bullet_char) == Some(c)
+                    }
                 });
             if inherited {
                 bullet.char_override = None;
@@ -1379,12 +1478,20 @@ impl<'a> Expected<'a> {
             }
             bullet
         });
-        // The template's indents, or without its list style, typst's.
-        let own = |v: f64| (!self.list_style && v != 0.0).then_some(v);
+        // The template's indents, or without its list style, typst's; and
+        // typst's for an item at a level the template draws no marker at.
+        let typst = !self.list_style || (p.bullet.is_some() && !marks);
+        let own = |v: f64| (typst && v != 0.0).then_some(v);
+        let shift = p
+            .bullet
+            .as_ref()
+            .and(p.list_root)
+            .and_then(|root| self.starts.as_ref()?.iter().find(|(r, _)| *r == root))
+            .map_or(0.0, |(_, left)| (p.left - left).max(0.0));
         Paragraph {
             props: ParaProps {
                 align: Some(p.align),
-                indent_pt: own(p.mar_l),
+                indent_pt: own(p.mar_l + shift),
                 first_line_indent_pt: own(p.indent),
                 bullet,
                 level: p.level,
@@ -1487,6 +1594,8 @@ fn marker_paragraph(m: &Marker, para: &Para) -> Prepared {
         face: m.style.family.clone(),
         exact: true,
         math: false,
+        omml: None,
+        picture: None,
     };
     let line = PLine {
         y: m.y,
@@ -1520,6 +1629,7 @@ fn marker_paragraph(m: &Marker, para: &Para) -> Prepared {
         text_box: None,
         placeholder: para.placeholder.clone(),
         snippet: m.text.clone(),
+        display: false,
     }
 }
 
@@ -1582,9 +1692,21 @@ fn trimmed_lines(para: &Para) -> Option<Vec<PLine>> {
                 // with "180 bps" in Arial Black (Windows ascent 1.1 em, not
                 // 0.905) sits where an all-Arial line does.
                 let size = runs.iter().map(|r| r.style.size).fold(0.0, f64::max);
-                let first =
-                    runs.iter().find(|r| !r.text.trim().is_empty()).unwrap_or(&runs[0]);
-                let (ascent, descent) = (first.ascent * size, first.descent * size);
+                // An equation's math is set in its own heights: the line is
+                // its text's, and at least as tall as its equations.
+                let visible = |r: &&Run| !r.text.trim().is_empty();
+                let first = runs
+                    .iter()
+                    .filter(visible)
+                    .find(|r| r.omml.is_none())
+                    .or_else(|| runs.iter().find(visible))
+                    .unwrap_or(&runs[0]);
+                let (mut ascent, mut descent) =
+                    (first.ascent * size, first.descent * size);
+                for math in runs.iter().filter(|r| r.omml.is_some()) {
+                    ascent = ascent.max(math.ascent * math.style.size);
+                    descent = descent.max(math.descent * math.style.size);
+                }
                 let left = runs[0].x;
                 let last = runs.last().expect("a line has runs");
                 let right = last.x + last.width - last.trail_ws;
@@ -1844,6 +1966,10 @@ fn group_boxes(prepared: Vec<Prepared>) -> Vec<Vec<Prepared>> {
 fn joins(group: &[Prepared], p: &Prepared) -> bool {
     let (first, prev) = (&group[0], &group[group.len() - 1]);
     if p.cell || first.cell || p.placeholder != first.placeholder {
+        return false;
+    }
+    // `PowerPoint` sets a display equation's lines in heights of its own.
+    if p.display || prev.display {
         return false;
     }
     let same_frame = p.frame.is_some() && p.frame == first.frame;
@@ -2355,6 +2481,7 @@ fn flowing_runs(p: &Prepared, mut convert: impl FnMut(&Run) -> TextRun) -> Vec<T
                 style,
                 hyperlink: None,
                 is_line_break: true,
+                math: None,
             });
         }
         let last = line.runs.len().saturating_sub(1);
@@ -2431,6 +2558,67 @@ fn link_target(url: &str) -> String {
     target
 }
 
+/// Points each link to a page, which names the page's number while the
+/// pages are read, at the page's first slide (`first_slides`, by page): a
+/// page may continue on more slides than one. A link to a page without a
+/// slide is left off.
+fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
+    let mut relink = |run: &mut TextRun| {
+        if let Some(Hyperlink::Slide { slide }) = &mut run.hyperlink {
+            match slide.checked_sub(1).and_then(|page| first_slides.get(page)) {
+                Some(first) => *slide = *first,
+                None => run.hyperlink = None,
+            }
+        }
+    };
+    for slide in slides {
+        for fill in &mut slide.fills {
+            match &mut fill.content {
+                Some(PlaceholderContent::Text(paragraphs)) => {
+                    paragraph_runs(paragraphs, &mut relink);
+                }
+                Some(PlaceholderContent::Table { grid, .. }) => {
+                    for cell in grid.iter_mut().flatten() {
+                        paragraph_runs(&mut cell.paragraphs, &mut relink);
+                    }
+                }
+                Some(
+                    PlaceholderContent::Picture { .. }
+                    | PlaceholderContent::FieldElement { .. },
+                )
+                | None => {}
+            }
+        }
+        for item in &mut slide.items {
+            item_runs(item, &mut relink);
+        }
+    }
+}
+
+/// Calls `f` on each text run in `item`.
+fn item_runs(item: &mut DeckItem, f: &mut impl FnMut(&mut TextRun)) {
+    match item {
+        DeckItem::TextBox(text_box) => paragraph_runs(&mut text_box.paragraphs, f),
+        DeckItem::Shape { paragraphs, .. } => paragraph_runs(paragraphs, f),
+        DeckItem::Table { grid, .. } => {
+            for cell in grid.iter_mut().flatten() {
+                paragraph_runs(&mut cell.paragraphs, f);
+            }
+        }
+        DeckItem::Group { items } => {
+            for child in items {
+                item_runs(child, f);
+            }
+        }
+        DeckItem::Picture { .. } | DeckItem::Chart { .. } => {}
+    }
+}
+
+/// Calls `f` on each text run in `paragraphs`.
+fn paragraph_runs(paragraphs: &mut [Paragraph], f: &mut impl FnMut(&mut TextRun)) {
+    paragraphs.iter_mut().flat_map(|p| &mut p.runs).for_each(f);
+}
+
 fn text_run(run: &Run) -> TextRun {
     let style = &run.style;
     TextRun {
@@ -2449,8 +2637,14 @@ fn text_run(run: &Run) -> TextRun {
             }),
             spacing_pt: letter_spacing(run.tracking),
         },
-        hyperlink: style.link.as_deref().map(link_target),
+        hyperlink: style.link.as_ref().map(|link| match link {
+            Link::Url(url) => Hyperlink::Url(link_target(url)),
+            // The page's number, until every page has its slides (see
+            // `link_slides`).
+            Link::Page(page) => Hyperlink::Slide { slide: *page },
+        }),
         is_line_break: false,
+        math: run.omml.clone(),
     }
 }
 
@@ -2476,6 +2670,69 @@ mod tests {
 
     const INK: Rgb = Rgb { r: 0x26, g: 0x26, b: 0x26 };
     const SLIDE: Size = Size { w_pt: 792.0, h_pt: 612.0 };
+
+    #[test]
+    fn links_to_pages_go_to_their_first_slides() {
+        // Page 2 continued on slides 2 and 3: a link to page 3 goes to
+        // slide 4, one to page 1 stays on slide 1, and one to a page
+        // without a slide is left off.
+        let linked = |page: usize| TextRun {
+            text: format!("page {page}"),
+            hyperlink: Some(Hyperlink::Slide { slide: page }),
+            ..TextRun::default()
+        };
+        let url = TextRun {
+            hyperlink: Some(Hyperlink::Url("https://example.com".into())),
+            ..TextRun::default()
+        };
+        let paragraph = Paragraph {
+            props: ParaProps::default(),
+            runs: vec![linked(3), linked(1), linked(7), url.clone()],
+        };
+        let mut slides = vec![DeckSlide {
+            fills: vec![PlannedPlaceholderFill {
+                placeholder: "body".into(),
+                node_ids: vec![],
+                content: Some(PlaceholderContent::Text(vec![paragraph.clone()])),
+                autostyle: true,
+                autofit: true,
+                paginate: true,
+                rows_per_slide: None,
+            }],
+            items: vec![DeckItem::Group {
+                items: vec![DeckItem::TextBox(DeckTextBox::new(
+                    crate::model::Rect::from_origin_size(
+                        Point { x_pt: 0.0, y_pt: 0.0 },
+                        Size { w_pt: 10.0, h_pt: 10.0 },
+                    ),
+                    vec![],
+                    vec![paragraph],
+                    None,
+                    None,
+                    false,
+                    false,
+                ))],
+            }],
+            ..DeckSlide::default()
+        }];
+        link_slides(&mut slides, &[1, 2, 4]);
+        let expected = [
+            Some(Hyperlink::Slide { slide: 4 }),
+            Some(Hyperlink::Slide { slide: 1 }),
+            None,
+            url.hyperlink,
+        ];
+        let Some(PlaceholderContent::Text(filled)) = &slides[0].fills[0].content else {
+            panic!("a text fill");
+        };
+        let DeckItem::Group { items } = &slides[0].items[0] else { panic!("a group") };
+        let DeckItem::TextBox(text_box) = &items[0] else { panic!("a text box") };
+        for paragraphs in [filled, &text_box.paragraphs] {
+            let links: Vec<_> =
+                paragraphs[0].runs.iter().map(|r| r.hyperlink.clone()).collect();
+            assert_eq!(links, expected);
+        }
+    }
 
     fn style(size: f64, bold: bool) -> RunStyle {
         RunStyle {
@@ -2516,6 +2773,8 @@ mod tests {
             exact: true,
             math: false,
             style,
+            omml: None,
+            picture: None,
         }
     }
 
@@ -3279,6 +3538,8 @@ mod tests {
         let expect = Expected {
             first: Some(&first),
             levels: &levels,
+            own: &[],
+            starts: None,
             list_style: true,
             unscale: false,
             base: None,
@@ -3289,6 +3550,128 @@ mod tests {
         assert_eq!(expect.run(&plain, 0).style.bold, Some(false));
         assert_eq!(expect.run(&bold, 1).style.bold, Some(true));
         assert_eq!(expect.run(&plain, 1).style.bold, None);
+    }
+
+    /// A level's bullet is the placeholder's own where its layout sets one
+    /// or none, else the master's, as in `PowerPoint`. Where the template
+    /// draws none, an item keeps its marker and typst's indents; where it
+    /// draws the item's marker, the item takes the template's.
+    #[test]
+    fn a_layout_level_without_a_bullet_keeps_the_items_marker() {
+        let mut para = bullet_para();
+        para.marker.as_mut().unwrap().text = "•".into();
+        let mut issues = vec![];
+        let p = prepare(&para, 1, &mut issues).remove(0);
+        let first =
+            PlaceholderDefaultStyle { bullet_char: Some('•'), ..Default::default() };
+        let master = [BodyLevelStyle {
+            bullet_char: Some('•'),
+            mar_l_emu: Some(228_600),
+            indent_emu: Some(-228_600),
+            ..Default::default()
+        }];
+        let fill = |own: &[BodyLevelStyle], list_style: bool| {
+            Expected {
+                first: Some(&first),
+                levels: &master,
+                own,
+                starts: None,
+                list_style,
+                unscale: false,
+                base: None,
+            }
+            .paragraph(&p)
+            .props
+        };
+        let char_of = |props: &ParaProps| props.bullet.as_ref().unwrap().char_override;
+
+        // The layout sets nothing: the master's bullet and indents.
+        let props = fill(&[], true);
+        assert_eq!(char_of(&props), None);
+        assert_eq!((props.indent_pt, props.first_line_indent_pt), (None, None));
+
+        // The layout says none: the item's own bullet and typst's indents.
+        let none = [BodyLevelStyle { bullet_none: true, ..Default::default() }];
+        let props = fill(&none, true);
+        assert_eq!(char_of(&props), Some('•'));
+        assert_eq!(props.indent_pt, Some(12.5));
+        assert_eq!(props.first_line_indent_pt, Some(-12.5));
+
+        // The layout draws another bullet: the item's own, at the
+        // template's indents.
+        let dash = [BodyLevelStyle { bullet_char: Some('–'), ..Default::default() }];
+        let props = fill(&dash, true);
+        assert_eq!(char_of(&props), Some('•'));
+        assert_eq!((props.indent_pt, props.first_line_indent_pt), (None, None));
+
+        // The layout draws the item's bullet: the template's.
+        let same = [BodyLevelStyle { bullet_char: Some('•'), ..Default::default() }];
+        assert_eq!(char_of(&fill(&same, true)), None);
+
+        // The list style off: typst's bullet and indents, as before.
+        let props = fill(&[], false);
+        assert_eq!(char_of(&props), Some('•'));
+        assert_eq!(props.indent_pt, Some(12.5));
+    }
+
+    /// The placeholder's first-level bullet is that level's only: a deeper
+    /// item with the same marker, at a level whose bullet is the master's
+    /// other one, keeps its own.
+    #[test]
+    fn a_first_level_bullet_is_not_a_deeper_levels() {
+        let mut para = bullet_para();
+        para.marker.as_mut().unwrap().text = "–".into();
+        let mut issues = vec![];
+        let mut p = prepare(&para, 1, &mut issues).remove(0);
+        p.level = Some(2);
+        let first =
+            PlaceholderDefaultStyle { bullet_char: Some('–'), ..Default::default() };
+        let own = [BodyLevelStyle { bullet_char: Some('–'), ..Default::default() }];
+        let bullet = BodyLevelStyle { bullet_char: Some('•'), ..Default::default() };
+        let master = [bullet.clone(), bullet.clone(), bullet];
+        let props = Expected {
+            first: Some(&first),
+            levels: &master,
+            own: &own,
+            starts: None,
+            list_style: true,
+            unscale: false,
+            base: None,
+        }
+        .paragraph(&p)
+        .props;
+        assert_eq!(props.bullet.unwrap().char_override, Some('–'));
+    }
+
+    /// A numbered item at a level the template draws no bullet at keeps
+    /// typst's hanging indent, so its number doesn't run into its text.
+    #[test]
+    fn a_numbered_item_where_the_layout_has_no_bullet_hangs() {
+        let mut issues = vec![];
+        let p = prepare(&enum_item("a.", 44.43, 12.9, 51.46, "alpha"), 1, &mut issues)
+            .remove(0);
+        let master = [BodyLevelStyle { bullet_char: Some('•'), ..Default::default() }];
+        let none = [BodyLevelStyle { bullet_none: true, ..Default::default() }];
+        let fill = |own: &[BodyLevelStyle]| {
+            Expected {
+                first: None,
+                levels: &master,
+                own,
+                starts: None,
+                list_style: true,
+                unscale: false,
+                base: None,
+            }
+            .paragraph(&p)
+            .props
+        };
+        let props = fill(&none);
+        assert!(props.bullet.as_ref().is_some_and(|b| b.kind == BulletKind::Decimal));
+        assert!(props.indent_pt.is_some_and(|v| v > 0.0), "{props:?}");
+        assert!(props.first_line_indent_pt.is_some_and(|v| v < 0.0), "{props:?}");
+        // Where the template draws a bullet, its indents, as before.
+        let props = fill(&[]);
+        assert_eq!((props.indent_pt, props.first_line_indent_pt), (None, None));
     }
 
     #[test]

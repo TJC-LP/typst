@@ -9,7 +9,8 @@ use zip::{CompressionMethod, DateTime};
 use super::export_context::ExportContext;
 use super::export_package::PreparedPptxExport;
 use super::master_layout_writer::{layouts_write_all, master_and_rels, media_names};
-use super::slide_writer::slide_xml_and_rels;
+use super::notes::{self, NotesPlan};
+use super::slide_writer::slide_xml_and_rels_with_notes;
 use super::template_types::{TemplatePassthrough, TemplateSource};
 use super::templates;
 use crate::model::{DeckModel, Size};
@@ -134,6 +135,7 @@ struct PackageScaffoldContext<'a> {
     layout_count: usize,
     tags: &'a TagPlan,
     extra_ext_refs: &'a [&'a str],
+    notes: Option<&'a NotesPlan>,
 }
 
 const MASTER_PATH: &str = "ppt/slideMasters/slideMaster1.xml";
@@ -338,6 +340,7 @@ pub(super) fn export_pptx<W: Write + Seek>(
         extra_extensions.iter().map(std::string::String::as_str).collect();
 
     let tags = plan_tags(deck);
+    let notes = NotesPlan::new(deck);
     let scaffold = PackageScaffoldContext {
         deck,
         opts,
@@ -345,6 +348,7 @@ pub(super) fn export_pptx<W: Write + Seek>(
         layout_count,
         tags: &tags,
         extra_ext_refs: &extra_ext_refs,
+        notes: notes.as_ref(),
     };
     write_package_scaffold(&mut zip, &scaffold, deflated)?;
 
@@ -367,7 +371,12 @@ pub(super) fn export_pptx<W: Write + Seek>(
     write_deck_charts(&mut zip, deck, deflated)?;
 
     // Slides
-    write_deck_slides(&mut zip, deck, global_shape_id, deflated)?;
+    write_deck_slides(&mut zip, deck, notes.as_ref(), global_shape_id, deflated)?;
+
+    // Speaker notes
+    if let Some(notes) = &notes {
+        write_deck_notes(&mut zip, deck, notes, size, deflated)?;
+    }
 
     zip.finish()?;
     Ok(())
@@ -438,7 +447,7 @@ fn write_package_scaffold<W: Write + Seek>(
     scaffold: &PackageScaffoldContext<'_>,
     deflated: SimpleFileOptions,
 ) -> Result<()> {
-    let (layout_files, extra_types): (Vec<String>, &[(String, String)]) =
+    let (layout_files, template_types): (Vec<String>, &[(String, String)]) =
         match &scaffold.deck.template_source {
             Some(TemplateSource::Passthrough(pt)) => (
                 pt.layout_xmls.iter().map(|(file, _)| file.clone()).collect(),
@@ -451,13 +460,17 @@ fn write_package_scaffold<W: Write + Seek>(
                 &[][..],
             ),
         };
+    let mut extra_types = template_types.to_vec();
+    if let Some(notes) = scaffold.notes {
+        extra_types.extend(notes.content_types());
+    }
     let content_types = templates::content_types_xml_parts(
         scaffold.deck.slides.len(),
         &layout_files,
         scaffold.deck.charts.len(),
         &scaffold.tags.new_paths(),
         scaffold.extra_ext_refs,
-        extra_types,
+        &extra_types,
     );
     write_zip_part(zip, "[Content_Types].xml", content_types.as_bytes(), deflated)?;
     write_zip_part(zip, "_rels/.rels", templates::root_rels().as_bytes(), deflated)?;
@@ -468,7 +481,9 @@ fn write_package_scaffold<W: Write + Seek>(
     let app_xml = templates::app_xml(scaffold.deck.slides.len());
     write_zip_part(zip, "docProps/app.xml", app_xml.as_bytes(), deflated)?;
 
-    let presentation_rels = templates::presentation_rels(1, scaffold.deck.slides.len());
+    let notes_master = scaffold.notes.is_some();
+    let presentation_rels =
+        templates::presentation_rels(1, scaffold.deck.slides.len(), notes_master);
     write_zip_part(
         zip,
         "ppt/_rels/presentation.xml.rels",
@@ -476,8 +491,11 @@ fn write_package_scaffold<W: Write + Seek>(
         deflated,
     )?;
 
-    let presentation_xml =
-        templates::presentation_xml(scaffold.size, scaffold.deck.slides.len());
+    let presentation_xml = templates::presentation_xml(
+        scaffold.size,
+        scaffold.deck.slides.len(),
+        notes_master,
+    );
     write_zip_part(zip, "ppt/presentation.xml", presentation_xml.as_bytes(), deflated)?;
     write_theme_and_props(zip, scaffold.deck, deflated)?;
     Ok(())
@@ -699,17 +717,50 @@ fn write_deck_charts<W: Write + Seek>(
 fn write_deck_slides<W: Write + Seek>(
     zip: &mut zip::ZipWriter<W>,
     deck: &ExportContext,
+    notes: Option<&NotesPlan>,
     global_shape_id: u32,
     deflated: SimpleFileOptions,
 ) -> Result<()> {
     let mut next_shape_id = global_shape_id;
     for (i, slide) in deck.slides.iter().enumerate() {
-        let (xml, rels, new_shape_id) = slide_xml_and_rels(slide, deck, next_shape_id);
+        let notes_part = notes.and_then(|plan| plan.parts[i].as_deref());
+        let (xml, rels, new_shape_id) =
+            slide_xml_and_rels_with_notes(slide, deck, next_shape_id, notes_part);
         next_shape_id = new_shape_id;
         let slide_path = format!("ppt/slides/slide{}.xml", i + 1);
         let rels_path = format!("ppt/slides/_rels/slide{}.xml.rels", i + 1);
         write_zip_part(zip, &slide_path, xml.as_bytes(), deflated)?;
         write_zip_part(zip, &rels_path, rels.as_bytes(), deflated)?;
+    }
+    Ok(())
+}
+
+/// The notes master, its theme, and a notes slide for each slide with notes.
+fn write_deck_notes<W: Write + Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    deck: &ExportContext,
+    plan: &NotesPlan,
+    size: Size,
+    deflated: SimpleFileOptions,
+) -> Result<()> {
+    write_zip_part(
+        zip,
+        notes::NOTES_MASTER,
+        notes::notes_master_xml(size).as_bytes(),
+        deflated,
+    )?;
+    write_zip_part(
+        zip,
+        "ppt/notesMasters/_rels/notesMaster1.xml.rels",
+        notes::notes_master_rels(&plan.theme).as_bytes(),
+        deflated,
+    )?;
+    write_zip_part(zip, &plan.theme, templates::theme_xml().as_bytes(), deflated)?;
+    for (i, (slide, part)) in deck.slides.iter().zip(&plan.parts).enumerate() {
+        let (Some(text), Some(part)) = (&slide.notes, part) else { continue };
+        write_zip_part(zip, part, notes::notes_slide_xml(text).as_bytes(), deflated)?;
+        let rels = part.replace("ppt/notesSlides/", "ppt/notesSlides/_rels/") + ".rels";
+        write_zip_part(zip, &rels, notes::notes_slide_rels(i + 1).as_bytes(), deflated)?;
     }
     Ok(())
 }

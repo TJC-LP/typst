@@ -137,6 +137,7 @@ fn stage_contracts_roundtrip_through_json_fixtures() {
         slides: vec![DeckSlide {
             name: Some("Slide 1".to_string()),
             layout_name: Some("Title and Content".to_string()),
+            notes: None,
             fills: vec![PlannedPlaceholderFill {
                 placeholder: "title".to_string(),
                 node_ids: vec![NodeId::from("node-1")],
@@ -159,6 +160,7 @@ fn stage_contracts_roundtrip_through_json_fixtures() {
                     autostyle: false,
                     autofit: false,
                     insets: None,
+                    fallback: None,
                 }),
                 DeckItem::Picture {
                     asset: AssetHandle::from("image-1"),

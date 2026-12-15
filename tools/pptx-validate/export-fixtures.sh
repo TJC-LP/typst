@@ -8,7 +8,10 @@
 # decks go in (OUT/<dir>-<name>.pptx). The fixtures' helper libraries are
 # skipped. The template the template fixtures attach,
 # templates/basic.pptx, is exported from templates/basic.typ first, into a
-# copy of the fixtures. Validate the decks with
+# copy of the fixtures, and templates/basic-bullets.pptx made from it the
+# way the tests make it (crates/typst-pptx/tests/support/mod.rs): its
+# layouts' placeholders draw a bullet where they say none. Validate the
+# decks with
 #
 #   dotnet run --project tools/pptx-validate -c Release -- OUT/*.pptx
 set -euo pipefail
@@ -33,6 +36,19 @@ export_deck() {
 }
 
 export_deck templates/basic.typ "$root/templates/basic.pptx"
+python3 - "$root/templates/basic.pptx" "$root/templates/basic-bullets.pptx" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as src, \
+        zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED) as dst:
+    for info in src.infolist():
+        data = src.read(info)
+        if info.filename.startswith("ppt/slideLayouts/") and info.filename.endswith(".xml"):
+            data = (data.decode("utf-8")
+                    .replace('marL="0" indent="0"', 'marL="228600" indent="-228600"')
+                    .replace("<a:buNone/>", '<a:buChar char="\u2022"/>')
+                    .encode("utf-8"))
+        dst.writestr(info.filename, data)
+PY
 
 failed=0
 count=0

@@ -94,12 +94,60 @@ pub struct TextRun {
     /// Inline formatting of the run.
     #[serde(default)]
     pub style: TextStyle,
-    /// Target URL; lowered to `a:hlinkClick` over an external hyperlink relationship.
+    /// Where clicking the run goes; lowered to `a:hlinkClick`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hyperlink: Option<String>,
+    pub hyperlink: Option<Hyperlink>,
     /// `true` marks a soft line break, lowered as `a:br` instead of `a:r`.
     #[serde(default)]
     pub is_line_break: bool,
+    /// An equation as `PowerPoint` math, lowered as `a14:m` instead of
+    /// `a:r`; `text` is its linear form, for readers without math.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math: Option<MathZone>,
+}
+
+/// An equation as Office Math: the `m:oMath` element (its `m:` prefix
+/// undeclared), its runs' `a:rPr` left empty for the writer to fill with
+/// the run's own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MathZone {
+    /// The `m:oMath` element.
+    pub omml: String,
+    /// A display equation: a math paragraph (`m:oMathPara`), centred.
+    #[serde(default)]
+    pub display: bool,
+    /// The equation as text, for readers without Office Math: its linear
+    /// form, in pieces raised or lowered where typst sets scripts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain: Vec<MathText>,
+}
+
+/// A piece of an equation's linear form (see [`MathZone::plain`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MathText {
+    /// The text.
+    pub text: String,
+    /// Raised or lowered, as a script; `None` on the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineShift>,
+}
+
+/// Where a run's link goes.
+///
+/// Serialized as a URL string, or as `{"slide": n}` for a slide of the deck.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Hyperlink {
+    /// An external URL, over a hyperlink relationship with
+    /// `TargetMode="External"`.
+    Url(String),
+    /// Another slide of the deck, by its number from 1, over a slide
+    /// relationship with `action="ppaction://hlinksldjump"`. A number past
+    /// the deck's last slide is left off.
+    Slide {
+        /// The slide's number, from 1.
+        slide: usize,
+    },
 }
 
 /// A paragraph: runs of text sharing alignment, indentation, and bullet style.
@@ -249,13 +297,116 @@ pub enum ShapeKind {
 }
 
 /// Outline stroke applied to a shape border.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     /// Line width in points, written to `a:ln/@w` in EMU.
     pub width_pt: Pt,
     /// Line color (`a:ln/a:solidFill`); `None` lowers as black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// Dash pattern (`a:prstDash` or `a:custDash`); `None` is a solid line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineDash>,
+    /// Line cap (`a:ln/@cap`), the shape of each dash's ends; `None` leaves
+    /// it to the application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LineCap>,
+}
+
+/// A line's dash pattern.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LineDash {
+    /// A preset pattern (`a:prstDash`).
+    #[serde(rename = "preset")]
+    Preset(PresetDash),
+    /// A pattern of its own (`a:custDash`): dash and gap lengths in
+    /// multiples of the line width, repeated along the line.
+    #[serde(rename = "custom")]
+    Custom(Vec<DashStop>),
+}
+
+/// One dash and the gap after it, in multiples of the line width
+/// (`a:custDash/a:ds/@d` and `@sp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DashStop {
+    /// Dash length.
+    pub dash: f64,
+    /// Gap length.
+    pub space: f64,
+}
+
+/// A preset dash pattern (`a:prstDash/@val`), its lengths in multiples of
+/// the line width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresetDash {
+    /// `sysDot`: 1 on, 1 off.
+    #[serde(rename = "sysDot")]
+    SysDot,
+    /// `dot`: 1 on, 3 off.
+    #[serde(rename = "dot")]
+    Dot,
+    /// `sysDash`: 3 on, 1 off.
+    #[serde(rename = "sysDash")]
+    SysDash,
+    /// `dash`: 4 on, 3 off.
+    #[serde(rename = "dash")]
+    Dash,
+    /// `lgDash`: 8 on, 3 off.
+    #[serde(rename = "lgDash")]
+    LgDash,
+    /// `sysDashDot`: 3 on, 1 off, 1 on, 1 off.
+    #[serde(rename = "sysDashDot")]
+    SysDashDot,
+    /// `dashDot`: 4 on, 3 off, 1 on, 3 off.
+    #[serde(rename = "dashDot")]
+    DashDot,
+    /// `lgDashDot`: 8 on, 3 off, 1 on, 3 off.
+    #[serde(rename = "lgDashDot")]
+    LgDashDot,
+}
+
+impl PresetDash {
+    /// The `a:prstDash/@val` value.
+    #[must_use]
+    pub const fn ooxml(self) -> &'static str {
+        match self {
+            Self::SysDot => "sysDot",
+            Self::Dot => "dot",
+            Self::SysDash => "sysDash",
+            Self::Dash => "dash",
+            Self::LgDash => "lgDash",
+            Self::SysDashDot => "sysDashDot",
+            Self::DashDot => "dashDot",
+            Self::LgDashDot => "lgDashDot",
+        }
+    }
+}
+
+/// The shape of a line's ends, and of each dash's (`a:ln/@cap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineCap {
+    /// `flat`: ends where the line does.
+    #[default]
+    #[serde(rename = "flat")]
+    Flat,
+    /// `rnd`: a half circle past the end.
+    #[serde(rename = "round")]
+    Round,
+    /// `sq`: a half square past the end.
+    #[serde(rename = "square")]
+    Square,
+}
+
+impl LineCap {
+    /// The `a:ln/@cap` value.
+    #[must_use]
+    pub const fn ooxml(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Round => "rnd",
+            Self::Square => "sq",
+        }
+    }
 }
 
 /// Solid fill for shapes and table cells.
@@ -393,15 +544,21 @@ pub struct CellBorders {
     pub bottom: Option<BorderSide>,
 }
 
-/// A single border side (width + color). A width of 0 is no line at all
-/// (`a:noFill`), not the thinnest one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A single border side (width, color and dash). A width of 0 is no line at
+/// all (`a:noFill`), not the thinnest one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BorderSide {
     /// Border width in points, written to the side's `@w` in EMU (clamped to at least 1 EMU).
     pub width_pt: Pt,
     /// Border color (`a:solidFill/a:srgbClr`); `None` lowers as black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// Dash pattern (`a:prstDash` or `a:custDash`); `None` is a solid line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineDash>,
+    /// Line cap (`@cap`); `None` leaves it to the application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LineCap>,
 }
 
 // ---------------------------------------------------------------------------

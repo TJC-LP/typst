@@ -149,7 +149,12 @@ fn stage_item_payloads(
     payloads: &mut StagedPayloads,
 ) -> Result<()> {
     match item {
-        DeckItem::TextBox(_) | DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
+        DeckItem::TextBox(textbox) => {
+            textbox.fallback.as_deref().map_or(Ok(()), |fallback| {
+                stage_item_payloads(fallback, asset_lookup, payloads)
+            })
+        }
+        DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
         DeckItem::Picture { asset, embedded, .. } => {
             stage_media_payload(asset, embedded.as_ref(), asset_lookup, payloads)
         }
@@ -302,6 +307,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title Slide".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::Picture {
                     asset: AssetHandle::from("image-1"),
@@ -365,6 +371,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: None,
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::Chart {
                     asset: chart_handle.clone(),
@@ -408,6 +415,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: None,
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::Chart {
                     asset: chart_handle.clone(),

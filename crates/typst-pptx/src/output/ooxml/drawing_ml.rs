@@ -12,6 +12,7 @@
 use super::core::{Element, ElementContent, Emu};
 use super::namespaces::prefix::{A, A16, AHYP};
 use super::namespaces::uri;
+use crate::model::{LineCap, LineDash};
 
 // =============================================================================
 // Transform and Geometry
@@ -123,6 +124,48 @@ pub fn ln(width_emu: Emu) -> Element {
 #[must_use]
 pub fn ln_with_fill(width_emu: Emu, r: u8, g: u8, b: u8) -> Element {
     ln(width_emu).with_child(solid_fill_rgb(r, g, b))
+}
+
+/// Give a line (`a:ln`, or a table cell's `a:lnL` etc., which already holds
+/// its fill) a dash pattern and a cap. `CT_LineProperties` takes the dash
+/// right after the fill, ahead of the join and the arrow ends, which these
+/// lines don't have.
+#[must_use]
+pub fn with_dash(
+    line: Element,
+    dash: Option<&LineDash>,
+    cap: Option<LineCap>,
+) -> Element {
+    let line = match cap {
+        Some(cap) => line.with_attr("cap", cap.ooxml()),
+        None => line,
+    };
+    match dash {
+        None => line,
+        Some(LineDash::Preset(preset)) => line.with_child(
+            Element::empty(Some(A), "prstDash").with_attr("val", preset.ooxml()),
+        ),
+        Some(LineDash::Custom(stops)) => line.with_child(stops.iter().fold(
+            Element::new(Some(A), "custDash"),
+            |cust, stop| {
+                cust.with_child(
+                    Element::empty(Some(A), "ds")
+                        .with_attr("d", line_width_percent(stop.dash))
+                        .with_attr("sp", line_width_percent(stop.space)),
+                )
+            },
+        )),
+    }
+}
+
+/// A length in multiples of the line width as `ST_PositivePercentage`:
+/// thousandths of a percent, so 100000 is one line width. The schema takes
+/// no 0, so a dash of no length (a dot, with round caps) is the shortest it
+/// takes.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to u32's range
+fn line_width_percent(widths: f64) -> String {
+    let value = (widths * 100_000.0).round().clamp(1.0, f64::from(i32::MAX));
+    (value as u32).to_string()
 }
 
 // =============================================================================
@@ -754,18 +797,31 @@ impl RPrBuilder {
     /// without it, `PowerPoint` draws linked text in the theme's hyperlink
     /// colour.
     #[must_use]
-    pub fn hlink_click(mut self, r_id: &str) -> Self {
+    pub fn hlink_click(self, r_id: &str) -> Self {
+        self.click(r_id, None)
+    }
+
+    /// Add a click action that jumps to the slide the relationship `r_id`
+    /// targets (`ppaction://hlinksldjump`), in the run's own colour as
+    /// [`Self::hlink_click`].
+    #[must_use]
+    pub fn slide_jump_click(self, r_id: &str) -> Self {
+        self.click(r_id, Some("ppaction://hlinksldjump"))
+    }
+
+    fn click(mut self, r_id: &str, action: Option<&str>) -> Self {
         let colour = Element::empty(Some(AHYP), "hlinkClr")
             .with_ns_attr("xmlns", "ahyp", uri::HYPERLINK_COLOR_2018)
             .with_attr("val", "tx");
         let ext = Element::new(Some(A), "ext")
             .with_attr("uri", "{A12FA001-AC4F-418D-AE19-62706E023703}")
             .with_child(colour);
-        self.children.push(
-            Element::new(Some(A), "hlinkClick")
-                .with_ns_attr("r", "id", r_id)
-                .with_child(Element::new(Some(A), "extLst").with_child(ext)),
-        );
+        let mut click = Element::new(Some(A), "hlinkClick").with_ns_attr("r", "id", r_id);
+        if let Some(action) = action {
+            click = click.with_attr("action", action);
+        }
+        self.children
+            .push(click.with_child(Element::new(Some(A), "extLst").with_child(ext)));
         self
     }
 

@@ -9,10 +9,10 @@ use drawingml_charts::ast::{
     Axis, AxisData, AxisPosition, BarChart, BarDirection, CategoryAxis, Chart, ChartKind,
     ChartSpace, ChartTitle, ColorSpec, DataLabel, DataLabelNumberFormat,
     DataLabelPosition, DataLabels, DataPoint, Fill, Grouping, Legend, LegendEntry,
-    LegendPosition, NumberFormat, NumericData, NumericLiteral, NumericPoint,
-    ParagraphProperties, PieChart, PlotArea, RunProperties, Scaling, Series, SeriesText,
-    ShapeProperties, SolidFillDef, StringLiteral, StringPoint, TextParagraph,
-    TextProperties, TickLabelPosition, ValueAxis,
+    LegendPosition, LineProperties, Marker, MarkerSymbol, NumberFormat, NumericData,
+    NumericLiteral, NumericPoint, ParagraphProperties, PieChart, PlotArea, RunProperties,
+    Scaling, Series, SeriesText, ShapeProperties, SolidFillDef, StringLiteral,
+    StringPoint, TextParagraph, TextProperties, TickLabelPosition, ValueAxis,
 };
 use drawingml_charts::serializer::serialize_chart_xml;
 
@@ -26,6 +26,10 @@ mod extras;
 /// 150 = 150% of bar width, creating balanced visual spacing between groups.
 /// This is the `PowerPoint` default for clustered bar/column charts.
 const DEFAULT_GAP_WIDTH: u16 = 150;
+
+/// Width of a line chart's series lines: 2.25pt in EMUs, `PowerPoint`'s
+/// own default for a line series.
+const LINE_SERIES_WIDTH_EMU: u32 = 28_575;
 
 /// Gap width for waterfall charts. Bridges read best with tight gaps
 /// (Office's native waterfall uses a similarly narrow spacing).
@@ -355,6 +359,13 @@ fn build_data_labels(spec: &DslChartSpec, kind: ChartLabelKind) -> Option<DataLa
     Some(data_labels)
 }
 
+/// Whether a colour can go into a chart as is: bare `RRGGBB` hex or a
+/// theme colour name (`accent1`, `tx1`, ...).
+pub(crate) fn is_chart_color(color: &str) -> bool {
+    (color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || normalize_scheme_color_name(color).is_some()
+}
+
 fn chart_color_spec(color: &str) -> ColorSpec {
     normalize_scheme_color_name(color).map_or_else(
         || ColorSpec::Srgb { val: color.to_string(), modifiers: vec![] },
@@ -542,6 +553,20 @@ fn build_bar_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         .enumerate()
         .map(|(idx, s)| build_series_with_color(idx, s, &spec.categories))
         .collect();
+    // The first series' point colours, as on a pie chart; exact-layout
+    // `point-colors` for that series replace them. One per point at most,
+    // and only colours a chart can take (the label reader reports the rest).
+    if let (Some(first), Some(dsl_first)) = (series.first_mut(), spec.series.first())
+        && let Some(colors) = dsl_first.colors.as_deref()
+    {
+        let colors: Vec<Option<String>> = colors
+            .iter()
+            .take(dsl_first.values.len())
+            .map(|color| color.clone().filter(|color| is_chart_color(color)))
+            .collect();
+        first.data_points =
+            extras::point_color_data_points(&colors, first.invert_if_negative);
+    }
     extras::apply_series_extras(spec, &mut series, data_labels.as_ref());
 
     // For stacked charts, bars stack directly on top of each other
@@ -626,12 +651,11 @@ fn build_bar_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
 fn build_line_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
     use drawingml_charts::ast::LineChart;
 
-    // Build series with colors
     let series = spec
         .series
         .iter()
         .enumerate()
-        .map(|(idx, s)| build_series_with_color(idx, s, &spec.categories))
+        .map(|(idx, s)| build_line_series(idx, s, &spec.categories))
         .collect();
 
     let data_labels = build_data_labels(spec, ChartLabelKind::Line);
@@ -645,7 +669,7 @@ fn build_line_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
     };
 
     // Build axes with titles from spec
-    let cat_axis = CategoryAxis {
+    let mut cat_axis = CategoryAxis {
         id: 1,
         position: AxisPosition::Bottom,
         cross_ax: 2,
@@ -654,7 +678,7 @@ fn build_line_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         ..Default::default()
     };
 
-    let val_axis = ValueAxis {
+    let mut val_axis = ValueAxis {
         id: 2,
         position: AxisPosition::Left,
         cross_ax: 1,
@@ -665,8 +689,9 @@ fn build_line_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         major_unit: spec.y_interval,
         ..Default::default()
     };
+    extras::apply_axis_extras(spec, &mut cat_axis, &mut val_axis);
 
-    Ok(ChartSpace {
+    let mut chart_space = ChartSpace {
         chart: Chart {
             title: build_chart_title(spec.title.as_deref()),
             plot_area: PlotArea {
@@ -678,7 +703,9 @@ fn build_line_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
             ..Default::default()
         },
         ..Default::default()
-    })
+    };
+    extras::apply_chart_wide_extras(spec, &mut chart_space);
+    Ok(chart_space)
 }
 
 /// Build a pie chart.
@@ -732,7 +759,7 @@ fn build_pie_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
     // the bottom unless the spec authors a `legend-pos`.
     let legend = build_pie_legend(spec);
 
-    Ok(ChartSpace {
+    let mut chart_space = ChartSpace {
         chart: Chart {
             title: build_chart_title(spec.title.as_deref()),
             plot_area: PlotArea {
@@ -744,7 +771,9 @@ fn build_pie_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
             ..Default::default()
         },
         ..Default::default()
-    })
+    };
+    extras::apply_chart_wide_extras(spec, &mut chart_space);
+    Ok(chart_space)
 }
 
 /// Build a legend for pie charts.
@@ -842,12 +871,12 @@ fn segment_data_labels(
     })
 }
 
-/// Legend that hides the invisible base series (entry 0) and keeps the rest.
-fn build_stacked_composite_legend(
-    show_legend: bool,
-    series_count: usize,
-) -> Option<Legend> {
-    if !show_legend || series_count == 0 {
+/// Legend that hides the invisible base series (entry 0) and keeps the rest,
+/// positioned to the right of the chart unless the spec authors a
+/// `legend-pos`.
+fn build_stacked_composite_legend(spec: &DslChartSpec) -> Option<Legend> {
+    let series_count = spec.series.len();
+    if !spec.show_legend || series_count == 0 {
         return None;
     }
 
@@ -861,7 +890,7 @@ fn build_stacked_composite_legend(
         .collect();
 
     Some(Legend {
-        position: LegendPosition::Right,
+        position: legend_position(spec.legend_position.as_deref(), LegendPosition::Right),
         legend_entries: entries,
         ..Default::default()
     })
@@ -902,14 +931,14 @@ fn build_waterfall_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         direction: BarDirection::Column,
         grouping: Grouping::Stacked,
         series,
-        gap_width: WATERFALL_GAP_WIDTH,
+        gap_width: extras::gap_width(spec, WATERFALL_GAP_WIDTH),
         overlap: STACKED_OVERLAP,
         axis_ids: (1, 2),
         data_labels: None, // labels ride the visible series only
         ..Default::default()
     };
 
-    let cat_axis = CategoryAxis {
+    let mut cat_axis = CategoryAxis {
         id: 1,
         position: AxisPosition::Bottom,
         cross_ax: 2,
@@ -918,18 +947,20 @@ fn build_waterfall_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         ..Default::default()
     };
 
-    let val_axis = ValueAxis {
+    let mut val_axis = ValueAxis {
         id: 2,
         position: AxisPosition::Left,
         cross_ax: 1,
-        scaling: Scaling::default(),
+        scaling: value_axis_scaling(spec),
         title: spec.y_axis_title.clone(),
         major_gridlines: spec.show_gridlines,
         number_format: value_axis_number_format(spec, false),
+        major_unit: spec.y_interval,
         ..Default::default()
     };
+    extras::apply_axis_extras(spec, &mut cat_axis, &mut val_axis);
 
-    Ok(ChartSpace {
+    let mut chart_space = ChartSpace {
         chart: Chart {
             title: build_chart_title(spec.title.as_deref()),
             plot_area: PlotArea {
@@ -937,11 +968,13 @@ fn build_waterfall_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
                 axes: vec![Axis::Category(cat_axis), Axis::Value(Box::new(val_axis))],
                 ..Default::default()
             },
-            legend: build_stacked_composite_legend(spec.show_legend, spec.series.len()),
+            legend: build_stacked_composite_legend(spec),
             ..Default::default()
         },
         ..Default::default()
-    })
+    };
+    extras::apply_chart_wide_extras(spec, &mut chart_space);
+    Ok(chart_space)
 }
 
 /// Build a horizontal range-bar chart from derived Base/Range series.
@@ -973,7 +1006,7 @@ fn build_range_bar_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         direction: BarDirection::Bar,
         grouping: Grouping::Stacked,
         series: vec![base, span],
-        gap_width: DEFAULT_GAP_WIDTH,
+        gap_width: extras::gap_width(spec, DEFAULT_GAP_WIDTH),
         overlap: STACKED_OVERLAP,
         axis_ids: (1, 2),
         data_labels: None,
@@ -984,7 +1017,7 @@ fn build_range_bar_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
     // Reverse the category order (first category at top) and pin the value
     // axis at the visual bottom by crossing at the category maximum — the
     // canonical OOXML pattern for Gantt-style charts.
-    let cat_axis = CategoryAxis {
+    let mut cat_axis = CategoryAxis {
         id: 1,
         position: AxisPosition::Left,
         cross_ax: 2,
@@ -997,19 +1030,21 @@ fn build_range_bar_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
         ..Default::default()
     };
 
-    let val_axis = ValueAxis {
+    let mut val_axis = ValueAxis {
         id: 2,
         position: AxisPosition::Bottom,
         cross_ax: 1,
-        scaling: Scaling::default(),
+        scaling: value_axis_scaling(spec),
         title: spec.x_axis_title.clone(),
         major_gridlines: spec.show_gridlines,
         number_format: value_axis_number_format(spec, false),
+        major_unit: spec.y_interval,
         crosses: drawingml_charts::ast::AxisCrosses::Max,
         ..Default::default()
     };
+    extras::apply_axis_extras(spec, &mut cat_axis, &mut val_axis);
 
-    Ok(ChartSpace {
+    let mut chart_space = ChartSpace {
         chart: Chart {
             title: build_chart_title(spec.title.as_deref()),
             plot_area: PlotArea {
@@ -1017,11 +1052,25 @@ fn build_range_bar_chart(spec: &DslChartSpec) -> Result<ChartSpace, String> {
                 axes: vec![Axis::Category(cat_axis), Axis::Value(Box::new(val_axis))],
                 ..Default::default()
             },
-            legend: build_stacked_composite_legend(spec.show_legend, spec.series.len()),
+            legend: build_stacked_composite_legend(spec),
             ..Default::default()
         },
         ..Default::default()
-    })
+    };
+    extras::apply_chart_wide_extras(spec, &mut chart_space);
+    Ok(chart_space)
+}
+
+/// A series' colour: the authored one, or the theme accents in turn.
+fn series_color_spec(idx: usize, series: &DslChartSeries) -> ColorSpec {
+    series.color.as_ref().map_or_else(
+        || {
+            // Default: cycle through theme accent colors (accent1-accent6)
+            let scheme_color = ACCENT_SCHEME_COLORS[idx % ACCENT_SCHEME_COLORS.len()];
+            ColorSpec::Scheme { val: scheme_color.to_string(), modifiers: vec![] }
+        },
+        |color| chart_color_spec(color),
+    )
 }
 
 /// Build a series with scheme color fill.
@@ -1031,22 +1080,43 @@ fn build_series_with_color(
     categories: &[String],
 ) -> Series {
     let mut ser = build_series(idx, series, categories);
-
-    // Use the authored color if provided, otherwise cycle through theme accents.
-    let color_spec = series.color.as_ref().map_or_else(
-        || {
-            // Default: cycle through theme accent colors (accent1-accent6)
-            let scheme_color = ACCENT_SCHEME_COLORS[idx % ACCENT_SCHEME_COLORS.len()];
-            ColorSpec::Scheme { val: scheme_color.to_string(), modifiers: vec![] }
-        },
-        |color| chart_color_spec(color),
-    );
-
     ser.shape_properties = Some(ShapeProperties {
-        fill: Some(Fill::Solid(SolidFillDef { color: color_spec })),
+        fill: Some(Fill::Solid(SolidFillDef { color: series_color_spec(idx, series) })),
         ..Default::default()
     });
+    ser
+}
 
+/// Build a line series in its colour.
+///
+/// A line is drawn with the series' outline (`a:ln`), not its fill: with
+/// only a fill, `PowerPoint` draws the line in the theme's accent colours.
+/// The markers (left to the viewer's automatic symbol) take the colour as
+/// well, filled and outlined.
+fn build_line_series(
+    idx: usize,
+    series: &DslChartSeries,
+    categories: &[String],
+) -> Series {
+    let mut ser = build_series(idx, series, categories);
+    let fill = Fill::Solid(SolidFillDef { color: series_color_spec(idx, series) });
+    ser.shape_properties = Some(ShapeProperties {
+        line: Some(LineProperties {
+            w: Some(LINE_SERIES_WIDTH_EMU),
+            fill: Some(fill.clone()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    ser.marker = Some(Marker {
+        symbol: MarkerSymbol::Auto,
+        size: None,
+        shape_properties: Some(ShapeProperties {
+            fill: Some(fill.clone()),
+            line: Some(LineProperties { fill: Some(fill), ..Default::default() }),
+            ..Default::default()
+        }),
+    });
     ser
 }
 
@@ -3158,5 +3228,131 @@ mod tests {
                 assert_eq!(with(position), best_fit, "{chart_type} {position}");
             }
         }
+    }
+
+    /// Waterfall and range-bar charts take `y-min`, `y-max` and
+    /// `y-interval` on their value axis, as bar and line charts do.
+    #[test]
+    fn waterfall_and_range_bar_axis_bounds_emit_explicit_scaling_and_major_unit() {
+        for base in [waterfall_test_spec(), range_bar_test_spec()] {
+            let spec = DslChartSpec {
+                y_min: Some(80.0),
+                y_max: Some(140.0),
+                y_interval: Some(20.0),
+                ..base
+            };
+            let xml = String::from_utf8(build_chart_xml(&spec).unwrap()).unwrap();
+            let axis = value_axis_section(&xml);
+            assert!(
+                axis.contains(
+                    r#"<c:scaling><c:orientation val="minMax"/><c:max val="140"/><c:min val="80"/></c:scaling>"#
+                ),
+                "{}: {axis}",
+                spec.chart_type
+            );
+            assert!(axis.contains(r#"<c:majorUnit val="20"/>"#), "{axis}");
+        }
+        // Without them, the axis scales itself as before.
+        let xml =
+            String::from_utf8(build_chart_xml(&waterfall_test_spec()).unwrap()).unwrap();
+        let axis = value_axis_section(&xml);
+        assert!(!axis.contains("<c:min ") && !axis.contains("<c:majorUnit"), "{axis}");
+    }
+
+    /// A line series is coloured by its outline (`a:ln`), which is what
+    /// `PowerPoint` draws the line with, and its markers take the colour.
+    #[test]
+    fn line_series_colors_are_line_outlines_and_markers() {
+        let spec = DslChartSpec {
+            chart_type: "line".to_string(),
+            series: vec![
+                DslChartSeries {
+                    name: "House".to_string(),
+                    values: vec![84.5, 85.0],
+                    color: Some("2E7D32".to_string()),
+                    colors: None,
+                },
+                DslChartSeries {
+                    name: "Single".to_string(),
+                    values: vec![86.0, 86.5],
+                    color: None,
+                    colors: None,
+                },
+            ],
+            categories: vec!["Jan".to_string(), "Feb".to_string()],
+            ..create_test_spec()
+        };
+        let xml = String::from_utf8(build_chart_xml(&spec).unwrap()).unwrap();
+        let sers = ser_sections(&xml);
+        assert!(
+            sers[0].contains(
+                r#"<c:spPr><a:ln w="28575"><a:solidFill><a:srgbClr val="2E7D32"/></a:solidFill></a:ln></c:spPr><c:marker><c:symbol val="auto"/><c:spPr><a:solidFill><a:srgbClr val="2E7D32"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val="2E7D32"/></a:solidFill></a:ln></c:spPr></c:marker>"#
+            ),
+            "{}",
+            sers[0]
+        );
+        // A series without a colour takes the next theme accent, also as
+        // its line.
+        assert!(
+            sers[1].contains(
+                r#"<c:spPr><a:ln w="28575"><a:solidFill><a:schemeClr val="accent2"/></a:solidFill></a:ln></c:spPr>"#
+            ),
+            "{}",
+            sers[1]
+        );
+    }
+
+    /// Waterfall and range-bar charts put their legend where `legend-pos`
+    /// says, to the right by default.
+    #[test]
+    fn waterfall_and_range_bar_legend_position() {
+        for base in [waterfall_test_spec(), range_bar_test_spec()] {
+            let with = |position: Option<&str>| {
+                let spec = DslChartSpec {
+                    show_legend: true,
+                    legend_position: position.map(str::to_string),
+                    ..base.clone()
+                };
+                String::from_utf8(build_chart_xml(&spec).unwrap()).unwrap()
+            };
+            assert!(with(Some("b")).contains(r#"<c:legendPos val="b"/>"#));
+            assert!(with(Some("top")).contains(r#"<c:legendPos val="t"/>"#));
+            assert!(with(None).contains(r#"<c:legendPos val="r"/>"#));
+            // The base series stays out of the legend.
+            assert!(
+                with(Some("b")).contains(
+                    r#"<c:legendEntry><c:idx val="0"/><c:delete val="1"/></c:legendEntry>"#
+                ),
+                "{}",
+                with(Some("b"))
+            );
+        }
+    }
+
+    /// The first series' point colours (a chart label's `pc`) colour a
+    /// bar chart's bars, as they colour a pie's slices.
+    #[test]
+    fn bar_chart_point_colors_write_data_points() {
+        let mut spec = create_test_spec();
+        spec.series[0].colors =
+            Some(vec![Some("2E7D32".to_string()), None, Some("accent3".to_string())]);
+        let xml = String::from_utf8(build_chart_xml(&spec).unwrap()).unwrap();
+        let sers = ser_sections(&xml);
+        assert_eq!(sers[0].matches("<c:dPt>").count(), 2, "{}", sers[0]);
+        assert!(
+            sers[0].contains(
+                r#"<c:dPt><c:idx val="0"/><c:invertIfNegative val="0"/><c:spPr><a:solidFill><a:srgbClr val="2E7D32"/></a:solidFill></c:spPr></c:dPt>"#
+            ),
+            "{}",
+            sers[0]
+        );
+        assert!(
+            sers[0].contains(
+                r#"<c:dPt><c:idx val="2"/><c:invertIfNegative val="0"/><c:spPr><a:solidFill><a:schemeClr val="accent3"/>"#
+            ),
+            "{}",
+            sers[0]
+        );
+        assert!(!sers[1].contains("<c:dPt>"), "{}", sers[1]);
     }
 }
