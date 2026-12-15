@@ -42,6 +42,7 @@ fixtures! {
     charts_legend_defaults: "charts/legend_defaults.typ",
     charts_negative_bars: "charts/negative_bars.typ",
     charts_same_data: "charts/same_data.typ",
+    charts_settings: "charts/settings.typ",
     corpus_code_blocks: "corpus/code_blocks.typ",
     corpus_images_fit_modes: "corpus/images_fit_modes.typ",
     corpus_math_formulas: "corpus/math_formulas.typ",
