@@ -20,6 +20,7 @@ pptx-parser-core = { workspace = true }
 drawingml-charts = { workspace = true }
 drawingml-core = { workspace = true }
 anyhow = { workspace = true }
+codex = { workspace = true }
 quick-xml = { workspace = true }
 roxmltree = { workspace = true }
 serde = { workspace = true }
@@ -27,6 +28,7 @@ serde_json = { workspace = true }
 time = { workspace = true }
 tiny-skia = { workspace = true }
 tracing = { workspace = true }
+unicode-math-class = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]

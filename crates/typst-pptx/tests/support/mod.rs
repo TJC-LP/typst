@@ -305,12 +305,17 @@ fn rooted(xml: &str) -> String {
         return xml.to_string();
     }
     format!(
-        "<fragment xmlns:a=\"{A}\" xmlns:p=\"{P}\" xmlns:c=\"{C}\" xmlns:r=\"{R}\">{xml}</fragment>"
+        "<fragment xmlns:a=\"{A}\" xmlns:p=\"{P}\" xmlns:c=\"{C}\" xmlns:r=\"{R}\" \
+         xmlns:m=\"{M}\" xmlns:mc=\"{MC}\" xmlns:a14=\"{A14}\">{xml}</fragment>"
     )
 }
 
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+/// Office Math.
+pub const M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const A14: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
 
 /// The text of `xml`'s runs (`a:t`), unescaped and joined.
 pub fn texts(xml: &str) -> String {
@@ -322,7 +327,9 @@ pub fn texts(xml: &str) -> String {
         .collect()
 }
 
-/// The text of each of `xml`'s paragraphs (`a:p`), unescaped.
+/// The text of each of `xml`'s paragraphs (`a:p`), unescaped. An
+/// equation's (Office Math) is the characters it draws: its runs' text and
+/// its delimiters and operators.
 pub fn paragraphs(xml: &str) -> Vec<String> {
     let xml = rooted(xml);
     let doc = roxmltree::Document::parse(&xml).expect("the part parses");
@@ -330,8 +337,18 @@ pub fn paragraphs(xml: &str) -> Vec<String> {
         .filter(|n| n.has_tag_name((A, "p")))
         .map(|p| {
             p.descendants()
-                .filter(|n| n.has_tag_name((A, "t")))
-                .filter_map(|n| n.text())
+                .filter_map(|n| {
+                    if n.has_tag_name((A, "t")) || n.has_tag_name((M, "t")) {
+                        n.text()
+                    } else if ["chr", "begChr", "sepChr", "endChr"]
+                        .iter()
+                        .any(|name| n.has_tag_name((M, *name)))
+                    {
+                        n.attribute((M, "val"))
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         })
         .collect()
@@ -363,6 +380,8 @@ pub fn elements(xml: &str, tag: &str) -> Vec<String> {
         "a" => A,
         "p" => P,
         "c" => C,
+        "m" => M,
+        "mc" => MC,
         _ => panic!("unknown prefix {prefix}"),
     };
     let xml = rooted(xml);

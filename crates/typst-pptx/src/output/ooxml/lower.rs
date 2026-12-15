@@ -10,7 +10,8 @@
 //! - Paragraphs and text runs with styling
 
 use crate::model::{
-    Bullet, BulletKind, CellBorders, Hyperlink, ImageFit, ParaAlign, ShapeKind, VAlign,
+    Bullet, BulletKind, CellBorders, Hyperlink, ImageFit, MathZone, ParaAlign, ShapeKind,
+    VAlign,
 };
 use crate::output::ir::{
     Chart, Frame, Group, Item, Paragraph, Picture, Shape, Table, TableCell, TableHAlign,
@@ -1173,6 +1174,8 @@ fn merge_runs(
         run.style.italic = run_flag_override(run.style.italic, italic_default);
         let can_merge = merged.last().is_some_and(|prev: &TextRun| {
             !prev.is_line_break
+                && prev.math.is_none()
+                && run.math.is_none()
                 && prev.style == run.style
                 && prev.hyperlink == run.hyperlink
         });
@@ -1280,8 +1283,11 @@ fn lower_paragraph_impl(
     p_elem
 }
 
-/// Lower a `TextRun` to an `a:r` element.
+/// Lower a `TextRun` to an `a:r` element, or an equation's to `a14:m`.
 pub fn lower_text_run(run: &TextRun, rels: &mut RelationshipManager) -> Element {
+    if let Some(math) = &run.math {
+        return lower_math(math, run);
+    }
     let mut r_pr = a::r_pr()
         .sz(pt_to_hundredths(run.style.size_pt))
         // Always set b, i, u, strike explicitly to match old behavior
@@ -1340,6 +1346,51 @@ fn link_click(
 /// relative to the slides' folder, as `PowerPoint` writes it.
 pub fn slide_target(number: usize) -> String {
     format!("slide{number}.xml")
+}
+
+/// The typeface `PowerPoint` sets its math in.
+pub const MATH_FONT: &str = "Cambria Math";
+
+/// An equation as `PowerPoint` stores one in a paragraph: an `a14:m` that
+/// holds the Office Math, a display equation in a math paragraph
+/// (`m:oMathPara`) centred in the text box. Each math run is set in the
+/// run's size and colour, in `PowerPoint`'s math font. The slide writer
+/// wraps a shape that holds one in `mc:AlternateContent`, with a fallback
+/// for readers without Office 2010's math.
+fn lower_math(math: &MathZone, run: &TextRun) -> Element {
+    let mut r_pr = a::r_pr().lang("en-US").sz(pt_to_hundredths(run.style.size_pt));
+    if let Some(rgb) = run.style.color {
+        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+    }
+    let r_pr = super::serialize_fragment(&r_pr.latin(MATH_FONT).build());
+    let omml = math.omml.replace("<a:rPr/>", &r_pr);
+    let omml = if math.display {
+        format!(
+            "<m:oMathPara><m:oMathParaPr><m:jc m:val=\"centerGroup\"/></m:oMathParaPr>{omml}</m:oMathPara>"
+        )
+    } else {
+        omml
+    };
+    Element {
+        ns_prefix: Some("a14"),
+        name: "m",
+        attributes: vec![],
+        content: super::ElementContent::RawXml(omml),
+    }
+    .with_ns_attr("xmlns", "a14", super::namespaces::uri::DRAWING_ML_2010)
+    .with_ns_attr("xmlns", "m", super::namespaces::uri::MATH)
+}
+
+/// Whether an element holds an equation (`a14:m`).
+#[must_use]
+pub fn has_math(element: &Element) -> bool {
+    if element.ns_prefix == Some("a14") && element.name == "m" {
+        return true;
+    }
+    match &element.content {
+        super::ElementContent::Children(children) => children.iter().any(has_math),
+        _ => false,
+    }
 }
 
 // =============================================================================
@@ -1541,6 +1592,9 @@ fn lower_text_run_with_defaults(
     rels: &mut RelationshipManager,
     template_style: Option<&PlaceholderDefaultStyle>,
 ) -> Element {
+    if let Some(math) = &run.math {
+        return lower_math(math, run);
+    }
     // Without a resolved placeholder default style, there is nothing meaningful
     // to inherit from, so emit the full run styling just like a free textbox.
     let Some(template_style) = template_style else {
@@ -1748,6 +1802,7 @@ mod tests {
                     style: default_text_style(),
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: true,
@@ -1756,6 +1811,7 @@ mod tests {
             autostyle: false,
             autofit: false,
             insets: None,
+            fallback: None,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1785,6 +1841,7 @@ mod tests {
                     },
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: false,
@@ -1793,6 +1850,7 @@ mod tests {
             autostyle: false,
             autofit: false,
             insets: None,
+            fallback: None,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1817,6 +1875,7 @@ mod tests {
                     style: default_text_style(),
                     hyperlink: Some(Hyperlink::Url("https://example.com".to_string())),
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: true,
@@ -1825,6 +1884,7 @@ mod tests {
             autostyle: false,
             autofit: false,
             insets: None,
+            fallback: None,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1850,6 +1910,7 @@ mod tests {
             },
             hyperlink: Some(Hyperlink::Url("https://example.com".to_string())),
             is_line_break: false,
+            math: None,
         };
         let mut rels = RelationshipManager::new();
         let xml = serialize_fragment(&lower_text_run(&run, &mut rels));
@@ -1878,6 +1939,7 @@ mod tests {
             style: default_text_style(),
             hyperlink: Some(Hyperlink::Slide { slide: 3 }),
             is_line_break: false,
+            math: None,
         };
         let mut rels = RelationshipManager::new();
         let xml = serialize_fragment(&lower_text_run(&run, &mut rels));
@@ -1907,6 +1969,7 @@ mod tests {
                 style: TextStyle { baseline: Some(baseline), ..default_text_style() },
                 hyperlink: None,
                 is_line_break: false,
+                math: None,
             };
             let mut rels = RelationshipManager::new();
             let xml = serialize_fragment(&lower_text_run(&run, &mut rels));
@@ -1963,6 +2026,7 @@ mod tests {
                     style: TextStyle { size_pt: 10.0, ..default_text_style() },
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: true,
@@ -1971,6 +2035,7 @@ mod tests {
             autostyle: true,
             autofit: true,
             insets: None,
+            fallback: None,
         };
         let body_levels = [BodyLevelStyle {
             font: Some("Georgia".to_string()),
@@ -2028,6 +2093,7 @@ mod tests {
                     style: default_text_style(),
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: true,
@@ -2036,6 +2102,7 @@ mod tests {
             autostyle: true,
             autofit: true,
             insets: None,
+            fallback: None,
         };
         let explicit = TextBox {
             autostyle: false,
@@ -2093,6 +2160,7 @@ mod tests {
                     style: TextStyle { size_pt: 10.0, ..TextStyle::default() },
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: true,
@@ -2101,6 +2169,7 @@ mod tests {
             autostyle: true,
             autofit: true,
             insets: None,
+            fallback: None,
         };
         let body_levels = [BodyLevelStyle {
             font: Some("Georgia".to_string()),
@@ -2153,6 +2222,7 @@ mod tests {
                 style: TextStyle { size_pt: 10.0, ..TextStyle::default() },
                 hyperlink: None,
                 is_line_break: false,
+                math: None,
             }],
         };
         let tb = TextBox {
@@ -2164,6 +2234,7 @@ mod tests {
             autostyle: true,
             autofit: false,
             insets: None,
+            fallback: None,
         };
         let body_levels = [BodyLevelStyle {
             bullet_char: Some('•'),
@@ -2204,6 +2275,7 @@ mod tests {
                     style: default_text_style(),
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             wrap: true,
@@ -2212,6 +2284,7 @@ mod tests {
             autostyle: true,
             autofit: false,
             insets: None,
+            fallback: None,
         };
         let style_ctx = PlaceholderTextStyleContext {
             template_style: None,
@@ -2284,6 +2357,7 @@ mod tests {
                             style: default_text_style(),
                             hyperlink: None,
                             is_line_break: false,
+                            math: None,
                         }],
                     }],
                     fill: None,
@@ -2299,6 +2373,7 @@ mod tests {
                             style: default_text_style(),
                             hyperlink: None,
                             is_line_break: false,
+                            math: None,
                         }],
                     }],
                     fill: None,
@@ -2342,6 +2417,7 @@ mod tests {
                         style: default_text_style(),
                         hyperlink: None,
                         is_line_break: false,
+                        math: None,
                     }],
                 }],
                 ..Default::default()
@@ -2375,6 +2451,7 @@ mod tests {
                     style: TextStyle { size_pt: 9.0, ..TextStyle::default() },
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             ..Default::default()
@@ -2408,6 +2485,7 @@ mod tests {
                     style: TextStyle { size_pt, ..TextStyle::default() },
                     hyperlink: None,
                     is_line_break: false,
+                    math: None,
                 }],
             }],
             ..Default::default()
@@ -2604,6 +2682,7 @@ mod tests {
                         style: default_text_style(),
                         hyperlink: None,
                         is_line_break: false,
+                        math: None,
                     }],
                 }],
                 fill: None,
@@ -2773,6 +2852,7 @@ mod tests {
                 style: default_text_style(),
                 hyperlink: None,
                 is_line_break: false,
+                math: None,
             }],
         };
 
@@ -2801,6 +2881,7 @@ mod tests {
                 style: default_text_style(),
                 hyperlink: None,
                 is_line_break: false,
+                math: None,
             }],
         };
 
@@ -2836,6 +2917,7 @@ mod tests {
                 style: default_text_style(),
                 hyperlink: None,
                 is_line_break: false,
+                math: None,
             }],
         };
 
@@ -2875,6 +2957,7 @@ mod tests {
                 style: default_text_style(),
                 hyperlink: None,
                 is_line_break: false,
+                math: None,
             }],
         };
 
@@ -2903,6 +2986,7 @@ mod tests {
             style: TextStyle { bold, ..default_text_style() },
             hyperlink: None,
             is_line_break: false,
+            math: None,
         };
         let para = Paragraph {
             props: ParaProps { level: Some(0), ..Default::default() },

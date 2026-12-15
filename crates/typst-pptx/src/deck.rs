@@ -16,6 +16,10 @@
 //! bullet: the marker's character and font at the list's level, the bullet
 //! where typst drew the marker and the text where typst drew the text.
 //!
+//! An equation is `PowerPoint` math in its paragraph's text; a display
+//! equation is a centred paragraph in a box of its own, which readers
+//! without Office Math show as a picture of the equation as typst drew it.
+//!
 //! On a template, the text of a labelled placeholder the slide's layout has
 //! goes into that placeholder instead ([`placeholder_fills`]): the layout
 //! places it, `PowerPoint` wraps it, and only the formatting that differs
@@ -273,12 +277,22 @@ pub(crate) fn build(
         beside.extend(boxes.iter().filter_map(|(group, _)| lines_rect(group)));
         for (group, direct) in boxes {
             let order = group.iter().map(|p| p.order).max().unwrap_or(0);
-            let text_box = match direct {
+            let mut text_box = match direct {
                 Some(spec) => {
                     direct_text_box(&group, spec, template, page.number, &mut issues)
                 }
                 None => text_box(&group, page.number, size, &beside, &mut issues),
             };
+            // A display equation's box: for readers without Office Math, the
+            // equation as typst drew it.
+            if let [p] = group.as_slice()
+                && let Some(i) =
+                    p.lines.iter().flat_map(|l| &l.runs).find_map(|r| r.picture)
+                && let Some((rect, png)) = page.equation_pictures.get(i)
+            {
+                text_box.fallback =
+                    Some(Box::new(assets.image("png", png.clone(), *rect)));
+            }
             slide_report.text_boxes += 1;
             slide_report.paragraphs += group.len();
             slide_report.lines += group.iter().map(|p| p.lines.len()).sum::<usize>();
@@ -387,30 +401,35 @@ impl Assets {
             }
             Graphic::Picture { rect, ext, bytes, .. } => {
                 report.pictures += 1;
-                let hash = typst::utils::hash128(&bytes);
-                let asset = self
-                    .handles
-                    .entry(hash)
-                    .or_insert_with(|| {
-                        let handle = AssetHandle::from(format!("image-{hash:032x}"));
-                        self.store.push(AssetRef {
-                            handle: handle.clone(),
-                            kind: AssetKind::Image,
-                            source_path: None,
-                            resolved_source_path: None,
-                            embedded: Some(EmbeddedMedia { ext: ext.to_string(), bytes }),
-                            chart_source: None,
-                        });
-                        handle
-                    })
-                    .clone();
-                DeckItem::Picture {
-                    asset,
-                    bounds: model_rect(rect),
-                    fit: ImageFit::Stretch,
-                    embedded: None,
-                }
+                self.image(ext, bytes, rect)
             }
+        }
+    }
+
+    /// A picture, sharing an asset with the same image drawn before.
+    fn image(&mut self, ext: &str, bytes: Vec<u8>, rect: Rect) -> DeckItem {
+        let hash = typst::utils::hash128(&bytes);
+        let asset = self
+            .handles
+            .entry(hash)
+            .or_insert_with(|| {
+                let handle = AssetHandle::from(format!("image-{hash:032x}"));
+                self.store.push(AssetRef {
+                    handle: handle.clone(),
+                    kind: AssetKind::Image,
+                    source_path: None,
+                    resolved_source_path: None,
+                    embedded: Some(EmbeddedMedia { ext: ext.to_string(), bytes }),
+                    chart_source: None,
+                });
+                handle
+            })
+            .clone();
+        DeckItem::Picture {
+            asset,
+            bounds: model_rect(rect),
+            fit: ImageFit::Stretch,
+            embedded: None,
         }
     }
 }
@@ -477,6 +496,8 @@ struct Prepared {
     text_box: Option<usize>,
     placeholder: Option<String>,
     snippet: String,
+    /// A display equation's paragraph: centred, in a box of its own.
+    display: bool,
 }
 
 /// Prepares a paragraph: trims it, sizes sub- and superscripts, finds its
@@ -607,10 +628,17 @@ fn prepare(para: &Para, slide: usize, issues: &mut Vec<Issue>) -> Vec<Prepared> 
     let stretched = lines[..lines.len() - 1]
         .iter()
         .any(|l| space_stretch(l).is_some_and(|s| s.abs() >= 0.01 * l.size));
+    // A display equation is centred on typst's centre line, as `PowerPoint`
+    // centres its math paragraph.
+    let display = lines
+        .iter()
+        .flat_map(|l| &l.runs)
+        .any(|r| r.omml.as_ref().is_some_and(|m| m.display));
     let align = match (
         &marker,
         alignment(&extents, para.container, para.justify, stretched, size),
     ) {
+        _ if display => ParaAlign::Center,
         (Some(_), ParaAlign::Justify) => ParaAlign::Justify,
         (Some(_), _) => ParaAlign::Left,
         (None, align) => align,
@@ -723,6 +751,7 @@ fn prepare(para: &Para, slide: usize, issues: &mut Vec<Issue>) -> Vec<Prepared> 
             text_box: para.text_box,
             placeholder: para.placeholder.clone(),
             snippet: snippet.clone(),
+            display,
         });
     }
     out
@@ -1565,6 +1594,8 @@ fn marker_paragraph(m: &Marker, para: &Para) -> Prepared {
         face: m.style.family.clone(),
         exact: true,
         math: false,
+        omml: None,
+        picture: None,
     };
     let line = PLine {
         y: m.y,
@@ -1598,6 +1629,7 @@ fn marker_paragraph(m: &Marker, para: &Para) -> Prepared {
         text_box: None,
         placeholder: para.placeholder.clone(),
         snippet: m.text.clone(),
+        display: false,
     }
 }
 
@@ -1660,9 +1692,21 @@ fn trimmed_lines(para: &Para) -> Option<Vec<PLine>> {
                 // with "180 bps" in Arial Black (Windows ascent 1.1 em, not
                 // 0.905) sits where an all-Arial line does.
                 let size = runs.iter().map(|r| r.style.size).fold(0.0, f64::max);
-                let first =
-                    runs.iter().find(|r| !r.text.trim().is_empty()).unwrap_or(&runs[0]);
-                let (ascent, descent) = (first.ascent * size, first.descent * size);
+                // An equation's math is set in its own heights: the line is
+                // its text's, and at least as tall as its equations.
+                let visible = |r: &&Run| !r.text.trim().is_empty();
+                let first = runs
+                    .iter()
+                    .filter(visible)
+                    .find(|r| r.omml.is_none())
+                    .or_else(|| runs.iter().find(visible))
+                    .unwrap_or(&runs[0]);
+                let (mut ascent, mut descent) =
+                    (first.ascent * size, first.descent * size);
+                for math in runs.iter().filter(|r| r.omml.is_some()) {
+                    ascent = ascent.max(math.ascent * math.style.size);
+                    descent = descent.max(math.descent * math.style.size);
+                }
                 let left = runs[0].x;
                 let last = runs.last().expect("a line has runs");
                 let right = last.x + last.width - last.trail_ws;
@@ -1922,6 +1966,10 @@ fn group_boxes(prepared: Vec<Prepared>) -> Vec<Vec<Prepared>> {
 fn joins(group: &[Prepared], p: &Prepared) -> bool {
     let (first, prev) = (&group[0], &group[group.len() - 1]);
     if p.cell || first.cell || p.placeholder != first.placeholder {
+        return false;
+    }
+    // `PowerPoint` sets a display equation's lines in heights of its own.
+    if p.display || prev.display {
         return false;
     }
     let same_frame = p.frame.is_some() && p.frame == first.frame;
@@ -2433,6 +2481,7 @@ fn flowing_runs(p: &Prepared, mut convert: impl FnMut(&Run) -> TextRun) -> Vec<T
                 style,
                 hyperlink: None,
                 is_line_break: true,
+                math: None,
             });
         }
         let last = line.runs.len().saturating_sub(1);
@@ -2595,6 +2644,7 @@ fn text_run(run: &Run) -> TextRun {
             Link::Page(page) => Hyperlink::Slide { slide: *page },
         }),
         is_line_break: false,
+        math: run.omml.clone(),
     }
 }
 
@@ -2723,6 +2773,8 @@ mod tests {
             exact: true,
             math: false,
             style,
+            omml: None,
+            picture: None,
         }
     }
 

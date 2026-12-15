@@ -100,6 +100,36 @@ pub struct TextRun {
     /// `true` marks a soft line break, lowered as `a:br` instead of `a:r`.
     #[serde(default)]
     pub is_line_break: bool,
+    /// An equation as `PowerPoint` math, lowered as `a14:m` instead of
+    /// `a:r`; `text` is its linear form, for readers without math.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math: Option<MathZone>,
+}
+
+/// An equation as Office Math: the `m:oMath` element (its `m:` prefix
+/// undeclared), its runs' `a:rPr` left empty for the writer to fill with
+/// the run's own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MathZone {
+    /// The `m:oMath` element.
+    pub omml: String,
+    /// A display equation: a math paragraph (`m:oMathPara`), centred.
+    #[serde(default)]
+    pub display: bool,
+    /// The equation as text, for readers without Office Math: its linear
+    /// form, in pieces raised or lowered where typst sets scripts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain: Vec<MathText>,
+}
+
+/// A piece of an equation's linear form (see [`MathZone::plain`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MathText {
+    /// The text.
+    pub text: String,
+    /// Raised or lowered, as a script; `None` on the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineShift>,
 }
 
 /// Where a run's link goes.

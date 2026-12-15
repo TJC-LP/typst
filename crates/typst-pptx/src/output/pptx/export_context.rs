@@ -204,7 +204,11 @@ fn collect_item_assets(
     payloads: &mut AssetPayloads,
 ) -> Result<()> {
     match item {
-        DeckItem::TextBox(_) | DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
+        DeckItem::TextBox(textbox) => textbox
+            .fallback
+            .as_deref()
+            .map_or(Ok(()), |fallback| collect_item_assets(fallback, package, payloads)),
+        DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
         DeckItem::Picture { asset, .. } => ensure_media_payload(asset, package, payloads),
         DeckItem::Chart { asset, .. } => ensure_chart_payload(asset, package, payloads),
         DeckItem::Group { items } => {
@@ -458,7 +462,14 @@ fn item_from_model(
 ) -> Result<Item> {
     match item {
         DeckItem::TextBox(textbox) => {
-            Ok(Item::TextBox(textbox_from_model(textbox, body_style_levels)))
+            let mut text_box = textbox_from_model(textbox, body_style_levels);
+            text_box.fallback = textbox
+                .fallback
+                .as_deref()
+                .map(|fallback| item_from_model(fallback, payloads, body_style_levels))
+                .transpose()?
+                .map(Box::new);
+            Ok(Item::TextBox(text_box))
         }
         DeckItem::Picture { asset, bounds, fit, .. } => {
             let media_id =
@@ -597,6 +608,7 @@ fn placeholder_content_item_from_model(
             autostyle,
             autofit,
             insets: None,
+            fallback: None,
         })),
         PlaceholderContent::Table {
             grid,
@@ -652,6 +664,7 @@ fn textbox_from_model(
         autostyle: textbox.autostyle,
         autofit: textbox.autofit,
         insets: textbox.insets,
+        fallback: None,
     }
 }
 
@@ -800,6 +813,7 @@ mod tests {
                                 style: TextStyle::default(),
                                 hyperlink: None,
                                 is_line_break: false,
+                                math: None,
                             }],
                         },
                     ])),
@@ -872,6 +886,7 @@ mod tests {
                             style: TextStyle::default(),
                             hyperlink: None,
                             is_line_break: false,
+                            math: None,
                         }],
                     }],
                     wrap: Some(true),
@@ -879,6 +894,7 @@ mod tests {
                     autostyle: false,
                     autofit: false,
                     insets: None,
+                    fallback: None,
                 })],
             }],
             assets: AssetStore::default(),
@@ -1088,6 +1104,7 @@ mod tests {
                                 },
                                 hyperlink: None,
                                 is_line_break: false,
+                                math: None,
                             }],
                         },
                         Paragraph {
@@ -1107,6 +1124,7 @@ mod tests {
                                 },
                                 hyperlink: None,
                                 is_line_break: false,
+                                math: None,
                             }],
                         },
                     ],
@@ -1115,6 +1133,7 @@ mod tests {
                     autostyle: true,
                     autofit: true,
                     insets: None,
+                    fallback: None,
                 })],
             }],
             assets: AssetStore::default(),

@@ -149,7 +149,12 @@ fn stage_item_payloads(
     payloads: &mut StagedPayloads,
 ) -> Result<()> {
     match item {
-        DeckItem::TextBox(_) | DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
+        DeckItem::TextBox(textbox) => {
+            textbox.fallback.as_deref().map_or(Ok(()), |fallback| {
+                stage_item_payloads(fallback, asset_lookup, payloads)
+            })
+        }
+        DeckItem::Shape { .. } | DeckItem::Table { .. } => Ok(()),
         DeckItem::Picture { asset, embedded, .. } => {
             stage_media_payload(asset, embedded.as_ref(), asset_lookup, payloads)
         }
