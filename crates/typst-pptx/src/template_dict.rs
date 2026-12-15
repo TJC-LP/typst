@@ -134,6 +134,7 @@ pub(crate) fn read(dict: &Dict) -> Result<DictTemplate, String> {
                             },
                             ..PlaceholderDefaultStyle::default()
                         }),
+                        levels: vec![],
                         inset_left_pt: inset("inset-left", 7.2),
                         inset_top_pt: inset("inset-top", 3.6),
                         inset_right_pt: inset("inset-right", 7.2),
