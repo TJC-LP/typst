@@ -392,7 +392,7 @@ fn slide_from_model(
 
     Ok(Slide {
         name: slide.name.clone(),
-        notes: None,
+        notes: slide.notes.clone(),
         items,
         layout,
         fills: slide
@@ -742,6 +742,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title and Content".to_string()),
+                notes: None,
                 fills: vec![crate::model::PlannedPlaceholderFill {
                     placeholder: "title".to_string(),
                     node_ids: Vec::new(),
@@ -781,6 +782,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title and Content".to_string()),
+                notes: None,
                 fills: vec![crate::model::PlannedPlaceholderFill {
                     placeholder: "title".to_string(),
                     node_ids: vec!["node-1".into()],
@@ -809,6 +811,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: None,
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::TextBox(DeckTextBox {
                     bounds: Rect::from_origin_size(
@@ -864,6 +867,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title Slide".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: Vec::new(),
             }],
@@ -912,6 +916,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Title Slide".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: Vec::new(),
             }],
@@ -961,6 +966,7 @@ mod tests {
             slides: vec![DeckSlide {
                 name: Some("Slide 1".to_string()),
                 layout_name: Some("Section Header".to_string()),
+                notes: None,
                 fills: Vec::new(),
                 items: vec![DeckItem::TextBox(DeckTextBox {
                     bounds: Rect::from_origin_size(

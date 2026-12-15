@@ -129,6 +129,8 @@ pub(crate) struct PageRead {
     /// The direct text boxes on the page (see [`crate::direct`]), in the
     /// order they were drawn.
     pub text_boxes: Vec<DirectBox>,
+    /// The page's speaker notes (see `crate::notes`).
+    pub notes: Option<String>,
     pub issues: Vec<Issue>,
 }
 
@@ -677,6 +679,7 @@ impl Walker {
             tables: vec![],
             charts: vec![],
             text_boxes: vec![],
+            notes: None,
             issues: vec![],
         };
         // A page fill becomes a rectangle under everything else.

@@ -463,11 +463,24 @@ fn replace_field_guids(txbody_xml: &str, shape_id: u32) -> String {
 }
 
 /// Generate slide XML and relationships using OOXML AST.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(super) fn slide_xml_and_rels(
     slide: &Slide,
     deck: &ExportContext,
     shape_id_start: u32,
+) -> (String, String, u32) {
+    slide_xml_and_rels_with_notes(slide, deck, shape_id_start, None)
+}
+
+/// Generate slide XML and relationships using OOXML AST, with a
+/// relationship to the slide's notes slide, `notes` (a part name in
+/// `ppt/notesSlides/`), when it has one.
+#[allow(clippy::too_many_lines)]
+pub(super) fn slide_xml_and_rels_with_notes(
+    slide: &Slide,
+    deck: &ExportContext,
+    shape_id_start: u32,
+    notes: Option<&str>,
 ) -> (String, String, u32) {
     let layout_file = slide_layout_file(slide, deck);
 
@@ -583,6 +596,11 @@ pub(super) fn slide_xml_and_rels(
     let sld = p::sld()
         .with_child(p::c_sld().with_child(sp_tree))
         .with_child(p::clr_map_ovr());
+
+    if let Some(part) = notes {
+        let file = part.trim_start_matches("ppt/notesSlides/");
+        rels.add(RelType::NotesSlide, format!("../notesSlides/{file}"), false);
+    }
 
     // Serialize
     let xml = serialize(&sld);

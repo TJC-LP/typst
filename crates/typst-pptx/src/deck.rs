@@ -294,6 +294,7 @@ pub(crate) fn build(
         let slide = DeckSlide {
             name: None,
             layout_name: page.layout,
+            notes: page.notes,
             fills,
             items: items.into_iter().map(|(_, item)| item).collect(),
         };

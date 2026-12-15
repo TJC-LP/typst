@@ -77,6 +77,7 @@ pub enum RelType {
     ViewProps,
     TableStyles,
     Chart,
+    NotesSlide,
 }
 
 impl RelType {
@@ -94,6 +95,7 @@ impl RelType {
             Self::ViewProps => rel_type::VIEW_PROPS,
             Self::TableStyles => rel_type::TABLE_STYLES,
             Self::Chart => rel_type::CHART,
+            Self::NotesSlide => rel_type::NOTES_SLIDE,
         }
     }
 }
