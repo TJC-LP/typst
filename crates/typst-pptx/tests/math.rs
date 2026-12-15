@@ -836,3 +836,50 @@ fn equations_typst_draws_otherwise_but_alike_stay_math() {
     assert_eq!(equations(&deck.slide(1)).len(), 1, "{}", deck.slide(1));
     assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
 }
+
+#[test]
+fn a_fraction_in_a_line_takes_the_text_s_size() {
+    // A fraction whose parts typst sets as scripts is math at the text's
+    // size, which PowerPoint scales its parts down from, with text before
+    // it or not.
+    for body in [
+        "$1/2$ of the total",
+        "- $1/2$ of the total",
+        "#table(columns: 2, [$1/2$], [x])",
+        "$1/2$",
+        "Half: $1/2$ of it",
+        "$ 1/2 $",
+        "$x^2$ here",
+        "$sum_i x$ here",
+        "$display(1/2)$ here",
+    ] {
+        let deck = self::deck(body);
+        let math = equation(&deck);
+        let runs = elements(&math, "m:r");
+        assert!(!runs.is_empty(), "{body}: {math}");
+        for run in runs {
+            assert!(run.contains(r#"sz="2400""#), "{body}: {run}");
+        }
+    }
+    // In a font without a math table, which typst scales scripts in as
+    // it does by default.
+    for body in [
+        "$1/2$",
+        "- $1/2$ of the total",
+        "#table(columns: 2, [$1/2$], [x])",
+        "$1/2$ #text(size: 12pt)[small after]",
+    ] {
+        let source =
+            format!("#show math.equation: set text(font: \"Libertinus Serif\")\n{body}");
+        let deck = self::deck(&source);
+        for run in elements(&equation(&deck), "m:r") {
+            assert!(run.contains(r#"sz="2400""#), "{body}: {run}");
+        }
+    }
+    // Set in its equation's own size.
+    let deck =
+        self::deck("#show math.equation: set text(size: 20pt)\n$1/2$ of the total");
+    for run in elements(&equation(&deck), "m:r") {
+        assert!(run.contains(r#"sz="2000""#), "{run}");
+    }
+}

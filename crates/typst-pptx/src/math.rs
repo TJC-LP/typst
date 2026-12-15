@@ -46,6 +46,9 @@ pub struct Omml {
     pub on_baseline: bool,
     /// Whether a line break splits it into rows.
     pub breaks: bool,
+    /// Whether all of it is fractions stacked in a line, whose parts typst
+    /// sets smaller than the equation (as scripts).
+    pub stacked: bool,
     /// The characters `PowerPoint` draws for it, in its order: its text,
     /// delimiters, operators and accents, without what it draws as lines
     /// (a fraction's bar, a radical's overline).
@@ -85,6 +88,10 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
     let on_baseline = nodes
         .iter()
         .any(|node| !matches!(node, Node::Frac { .. } | Node::Align));
+    let stacked = nodes.iter().any(|node| matches!(node, Node::Frac { .. }))
+        && nodes
+            .iter()
+            .all(|node| matches!(node, Node::Frac { small: true, .. } | Node::Align));
     let mut drawn = String::new();
     for node in &nodes {
         node.drawn(&mut drawn);
@@ -94,6 +101,7 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
         pieces: linear.pieces,
         on_baseline,
         breaks,
+        stacked,
         drawn,
     })
 }
@@ -133,8 +141,9 @@ enum Node {
     Run { text: String, plain: bool, spaced: bool },
     /// A space in the source, until the row settles whether it shows.
     Space,
-    /// A fraction: `kind` is OMML's `bar`, `skw`, `lin` or `noBar`.
-    Frac { num: Vec<Node>, den: Vec<Node>, kind: &'static str },
+    /// A fraction: `kind` is OMML's `bar`, `skw`, `lin` or `noBar`;
+    /// `small`: stacked in a line, its parts set as scripts.
+    Frac { num: Vec<Node>, den: Vec<Node>, kind: &'static str, small: bool },
     /// A base with scripts on its right.
     Scripts { base: Vec<Node>, sub: Option<Vec<Node>>, sup: Option<Vec<Node>> },
     /// A base with scripts on its left.
@@ -322,7 +331,8 @@ impl Reader {
                     "lin"
                 }
             };
-            return Ok(vec![Node::Frac { num, den, kind }]);
+            let small = !self.display && kind == "bar";
+            return Ok(vec![Node::Frac { num, den, kind, small }]);
         }
         if let Some(binom) = content.to_packed::<BinomElem>() {
             let inner = self.inner();
@@ -334,7 +344,12 @@ impl Reader {
                 }
                 den.extend(inner.row(lower, styles)?);
             }
-            return Ok(vec![paren(vec![Node::Frac { num, den, kind: "noBar" }])]);
+            return Ok(vec![paren(vec![Node::Frac {
+                num,
+                den,
+                kind: "noBar",
+                small: false,
+            }])]);
         }
         if let Some(attach) = content.to_packed::<AttachElem>() {
             return self.attach(attach, styles);
@@ -874,7 +889,7 @@ impl Node {
             Self::Space => m("r")
                 .with_child(Element::empty(Some("a"), "rPr"))
                 .with_child(m("t").with_text(" ")),
-            Self::Frac { num, den, kind } => {
+            Self::Frac { num, den, kind, .. } => {
                 let mut f = m("f");
                 if *kind != "bar" {
                     f = f.with_child(m("fPr").with_child(prop("type", *kind)));
@@ -1034,7 +1049,7 @@ impl Node {
         match self {
             Self::Run { text, .. } => out.push_str(text),
             Self::Align | Self::Space => {}
-            Self::Frac { num, den, kind } => {
+            Self::Frac { num, den, kind, .. } => {
                 all(num, out);
                 // A slash between its parts (typst's skewed one a fraction
                 // slash), but no bar or line.
@@ -1111,7 +1126,7 @@ impl Node {
                 }
             }
             Self::Align | Self::Space => {}
-            Self::Frac { num, den, kind } => {
+            Self::Frac { num, den, kind, .. } => {
                 out.group(num);
                 out.push(if *kind == "noBar" { " over " } else { "/" });
                 out.group(den);
