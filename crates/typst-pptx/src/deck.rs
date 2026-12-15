@@ -32,9 +32,9 @@ use crate::fit::{self, Fit};
 use crate::model::{
     AssetHandle, AssetKind, AssetRef, AssetStore, BaselineShift, BorderSide, Bullet,
     BulletKind, CellBorders, CellMargins, ChartAssetSource, DeckItem, DeckModel,
-    DeckSlide, DeckTextBox, EmbeddedMedia, Fill, ImageFit, ParaAlign, ParaProps,
-    Paragraph, PlaceholderContent, PlannedPlaceholderFill, Point, Rgb, ShapeKind, Size,
-    Stroke, TableCell, TextRun, TextStyle, VAlign,
+    DeckSlide, DeckTextBox, EmbeddedMedia, Fill, Hyperlink, ImageFit, ParaAlign,
+    ParaProps, Paragraph, PlaceholderContent, PlannedPlaceholderFill, Point, Rgb,
+    ShapeKind, Size, Stroke, TableCell, TextRun, TextStyle, VAlign,
 };
 use crate::number;
 use crate::output::pptx::{
@@ -43,7 +43,7 @@ use crate::output::pptx::{
 };
 use crate::pagination;
 use crate::report::{Issue, IssueKind, RegionReport, Report, SlideReport};
-use crate::style::{self, Rect, Script};
+use crate::style::{self, Link, Rect, Script};
 use crate::walk::{
     CellRead, ChartRead, Graphic, Marker, PageRead, Para, Region, Run, TableRead,
     clip_text,
@@ -73,6 +73,8 @@ pub(crate) fn build(
     });
     let mut assets = Assets::default();
     let mut slides: Vec<DeckSlide> = vec![];
+    // Each page's first slide, by page number from 1.
+    let mut first_slides: Vec<usize> = vec![];
     let fitted = crate::output::pptx::templates::slide_size(size);
     let mut size_noted = false;
     for page in pages {
@@ -303,6 +305,7 @@ pub(crate) fn build(
         // The page's first slide, now that pages before it may have
         // continued on more slides than one.
         let first = slides.len() + 1;
+        first_slides.push(first);
         for issue in &mut issues {
             issue.slide = first;
         }
@@ -319,6 +322,7 @@ pub(crate) fn build(
         slides.extend(more);
         report.issues.extend(issues);
     }
+    link_slides(&mut slides, &first_slides);
     let model = DeckModel {
         size,
         slides,
@@ -2505,6 +2509,67 @@ fn link_target(url: &str) -> String {
     target
 }
 
+/// Points each link to a page, which names the page's number while the
+/// pages are read, at the page's first slide (`first_slides`, by page): a
+/// page may continue on more slides than one. A link to a page without a
+/// slide is left off.
+fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
+    let mut relink = |run: &mut TextRun| {
+        if let Some(Hyperlink::Slide { slide }) = &mut run.hyperlink {
+            match slide.checked_sub(1).and_then(|page| first_slides.get(page)) {
+                Some(first) => *slide = *first,
+                None => run.hyperlink = None,
+            }
+        }
+    };
+    for slide in slides {
+        for fill in &mut slide.fills {
+            match &mut fill.content {
+                Some(PlaceholderContent::Text(paragraphs)) => {
+                    paragraph_runs(paragraphs, &mut relink);
+                }
+                Some(PlaceholderContent::Table { grid, .. }) => {
+                    for cell in grid.iter_mut().flatten() {
+                        paragraph_runs(&mut cell.paragraphs, &mut relink);
+                    }
+                }
+                Some(
+                    PlaceholderContent::Picture { .. }
+                    | PlaceholderContent::FieldElement { .. },
+                )
+                | None => {}
+            }
+        }
+        for item in &mut slide.items {
+            item_runs(item, &mut relink);
+        }
+    }
+}
+
+/// Calls `f` on each text run in `item`.
+fn item_runs(item: &mut DeckItem, f: &mut impl FnMut(&mut TextRun)) {
+    match item {
+        DeckItem::TextBox(text_box) => paragraph_runs(&mut text_box.paragraphs, f),
+        DeckItem::Shape { paragraphs, .. } => paragraph_runs(paragraphs, f),
+        DeckItem::Table { grid, .. } => {
+            for cell in grid.iter_mut().flatten() {
+                paragraph_runs(&mut cell.paragraphs, f);
+            }
+        }
+        DeckItem::Group { items } => {
+            for child in items {
+                item_runs(child, f);
+            }
+        }
+        DeckItem::Picture { .. } | DeckItem::Chart { .. } => {}
+    }
+}
+
+/// Calls `f` on each text run in `paragraphs`.
+fn paragraph_runs(paragraphs: &mut [Paragraph], f: &mut impl FnMut(&mut TextRun)) {
+    paragraphs.iter_mut().flat_map(|p| &mut p.runs).for_each(f);
+}
+
 fn text_run(run: &Run) -> TextRun {
     let style = &run.style;
     TextRun {
@@ -2523,7 +2588,12 @@ fn text_run(run: &Run) -> TextRun {
             }),
             spacing_pt: letter_spacing(run.tracking),
         },
-        hyperlink: style.link.as_deref().map(link_target),
+        hyperlink: style.link.as_ref().map(|link| match link {
+            Link::Url(url) => Hyperlink::Url(link_target(url)),
+            // The page's number, until every page has its slides (see
+            // `link_slides`).
+            Link::Page(page) => Hyperlink::Slide { slide: *page },
+        }),
         is_line_break: false,
     }
 }
@@ -2550,6 +2620,69 @@ mod tests {
 
     const INK: Rgb = Rgb { r: 0x26, g: 0x26, b: 0x26 };
     const SLIDE: Size = Size { w_pt: 792.0, h_pt: 612.0 };
+
+    #[test]
+    fn links_to_pages_go_to_their_first_slides() {
+        // Page 2 continued on slides 2 and 3: a link to page 3 goes to
+        // slide 4, one to page 1 stays on slide 1, and one to a page
+        // without a slide is left off.
+        let linked = |page: usize| TextRun {
+            text: format!("page {page}"),
+            hyperlink: Some(Hyperlink::Slide { slide: page }),
+            ..TextRun::default()
+        };
+        let url = TextRun {
+            hyperlink: Some(Hyperlink::Url("https://example.com".into())),
+            ..TextRun::default()
+        };
+        let paragraph = Paragraph {
+            props: ParaProps::default(),
+            runs: vec![linked(3), linked(1), linked(7), url.clone()],
+        };
+        let mut slides = vec![DeckSlide {
+            fills: vec![PlannedPlaceholderFill {
+                placeholder: "body".into(),
+                node_ids: vec![],
+                content: Some(PlaceholderContent::Text(vec![paragraph.clone()])),
+                autostyle: true,
+                autofit: true,
+                paginate: true,
+                rows_per_slide: None,
+            }],
+            items: vec![DeckItem::Group {
+                items: vec![DeckItem::TextBox(DeckTextBox::new(
+                    crate::model::Rect::from_origin_size(
+                        Point { x_pt: 0.0, y_pt: 0.0 },
+                        Size { w_pt: 10.0, h_pt: 10.0 },
+                    ),
+                    vec![],
+                    vec![paragraph],
+                    None,
+                    None,
+                    false,
+                    false,
+                ))],
+            }],
+            ..DeckSlide::default()
+        }];
+        link_slides(&mut slides, &[1, 2, 4]);
+        let expected = [
+            Some(Hyperlink::Slide { slide: 4 }),
+            Some(Hyperlink::Slide { slide: 1 }),
+            None,
+            url.hyperlink,
+        ];
+        let Some(PlaceholderContent::Text(filled)) = &slides[0].fills[0].content else {
+            panic!("a text fill");
+        };
+        let DeckItem::Group { items } = &slides[0].items[0] else { panic!("a group") };
+        let DeckItem::TextBox(text_box) = &items[0] else { panic!("a text box") };
+        for paragraphs in [filled, &text_box.paragraphs] {
+            let links: Vec<_> =
+                paragraphs[0].runs.iter().map(|r| r.hyperlink.clone()).collect();
+            assert_eq!(links, expected);
+        }
+    }
 
     fn style(size: f64, bold: bool) -> RunStyle {
         RunStyle {

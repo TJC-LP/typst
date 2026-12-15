@@ -20,9 +20,10 @@
 //! picture's preview (see [`crate::media`]): its rectangle is the picture's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use typst::foundations::{Content, Smart};
-use typst::introspection::{Location, Tag};
+use typst::introspection::{Introspector, Location, Tag};
 use typst::layout::{
     Frame, FrameItem, HAlignment, Length, PlaceElem, Point, Rel, Sides, Sizing,
     TrackSizings, Transform, VAlignment,
@@ -37,7 +38,7 @@ use typst::text::{
     HighlightElem, OverlineElem, StrikeElem, SubElem, SuperElem, TextItem, UnderlineElem,
 };
 use typst::visualize::{Geometry, Image, ImageKind, Shape};
-use typst_layout::{Page, PagedDocument};
+use typst_layout::{Page, PagedDocument, PagedIntrospector};
 
 use crate::direct::DirectBox;
 use crate::model::{
@@ -48,7 +49,7 @@ use crate::number;
 use crate::output::ooxml::serialize::is_xml_char;
 use crate::raster;
 use crate::report::{Issue, IssueKind};
-use crate::style::{self, DecoMetrics, PaintColor, Rect, RunStyle, Script};
+use crate::style::{self, DecoMetrics, Link, PaintColor, Rect, RunStyle, Script};
 
 /// Start of the slide labels the deck template writes; the full label is
 /// this prefix, then `<page>:<kind>:<name>`:
@@ -375,6 +376,8 @@ pub(crate) fn read(
         pixel_per_pt,
         templated,
         leave_art: templated && leave_art,
+        introspector: Some(document.introspector().clone()),
+        page_count: document.pages().len(),
         ..Walker::default()
     };
     for (index, page) in document.pages().iter().enumerate() {
@@ -430,8 +433,9 @@ struct OpenTag {
     /// For `par`, `place`, `cell` and list item part tags: the scope they
     /// opened.
     scope: Option<usize>,
-    /// For links: the URL, or `None` for a link inside the document.
-    url: Option<String>,
+    /// For links: where the link goes, or `None` for a place in the
+    /// document no page shows.
+    link: Option<Link>,
     /// For lists and enums: index into `Walker::lists`.
     list: Option<usize>,
 }
@@ -641,6 +645,10 @@ struct FoundPlaceholder {
 #[derive(Default)]
 struct Walker {
     pixel_per_pt: f64,
+    /// The document's introspector, which says what page a link goes to.
+    introspector: Option<Arc<PagedIntrospector>>,
+    /// How many pages the document has.
+    page_count: usize,
     /// The document carries its template: read layout labels.
     templated: bool,
     /// Its master and layouts have the art the deck template draws: leave it
@@ -884,7 +892,7 @@ impl Walker {
 
         let mut kind = TagKind::Other;
         let mut scope = None;
-        let mut url = None;
+        let mut link_to = None;
         let mut list = None;
         let in_list = self.tags.iter().any(|t| matches!(t.kind, TagKind::List(_)));
         if let Some(par) = elem.to_packed::<ParElem>() {
@@ -925,10 +933,7 @@ impl Walker {
             kind = TagKind::Super;
         } else if let Some(link) = elem.to_packed::<LinkElem>() {
             kind = TagKind::Link;
-            url = match &link.dest {
-                LinkTarget::Dest(Destination::Url(url)) => Some(url.as_str().to_string()),
-                _ => None,
-            };
+            link_to = self.link(&link.dest);
         } else if elem.is::<EquationElem>() {
             kind = TagKind::Equation;
         }
@@ -1110,7 +1115,22 @@ impl Walker {
             });
         }
 
-        self.tags.push(OpenTag { location, kind, scope, url, list });
+        self.tags.push(OpenTag { location, kind, scope, link: link_to, list });
+    }
+
+    /// Where a link goes: its URL, or the page its destination is on, if
+    /// the document has that page.
+    fn link(&self, dest: &LinkTarget) -> Option<Link> {
+        if let LinkTarget::Dest(Destination::Url(url)) = dest {
+            return Some(Link::Url(url.as_str().to_string()));
+        }
+        let introspector = self.introspector.as_deref()?;
+        let page = match dest.resolve_late(introspector).ok()? {
+            Destination::Url(url) => return Some(Link::Url(url.as_str().to_string())),
+            Destination::Position(position) => position.page,
+            Destination::Location(location) => introspector.page(location)?,
+        };
+        (page.get() <= self.page_count).then_some(Link::Page(page.get()))
     }
 
     fn end(&mut self, location: Location) {
@@ -1300,7 +1320,7 @@ impl Walker {
                 TagKind::Overline => marks.overline = Some(tag.location),
                 TagKind::Sub => marks.script = Some(Script::Sub),
                 TagKind::Super => marks.script = Some(Script::Super),
-                TagKind::Link => marks.link = Some((tag.url.clone(), tag.location)),
+                TagKind::Link => marks.link = Some((tag.link.clone(), tag.location)),
                 TagKind::Equation => marks.math = true,
                 _ => {}
             }
@@ -1311,7 +1331,7 @@ impl Walker {
             self.issue(
                 IssueKind::Link,
                 format!(
-                    "{:?} links inside the document; the deck keeps the text without the link",
+                    "{:?} links to a place in the document no page shows; the deck keeps the text without the link",
                     clip_text(&text.text)
                 ),
             );
@@ -1453,7 +1473,7 @@ impl Walker {
                 underline: marks.underline.is_some(),
                 strike: marks.strike.is_some(),
                 script: marks.script,
-                link: marks.link.and_then(|(url, _)| url),
+                link: marks.link.and_then(|(link, _)| link),
             },
             weight,
             ascent,
@@ -2618,8 +2638,9 @@ struct Marks {
     strike: Option<Location>,
     overline: Option<Location>,
     script: Option<Script>,
-    /// `Some(None)` for a link inside the document, with its location.
-    link: Option<(Option<String>, Location)>,
+    /// The link around the text, with its location: `Some(None)` for one
+    /// to a place in the document no page shows.
+    link: Option<(Option<Link>, Location)>,
     math: bool,
 }
 

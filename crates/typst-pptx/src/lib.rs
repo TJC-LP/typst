@@ -2134,12 +2134,12 @@ mod tests {
 
     #[test]
     fn export_warns_about_what_the_deck_shows_differently() {
-        // A link to a place inside the document is left off; the deck keeps
-        // the text. The warning names the slide and the text.
+        // A link to a page the document doesn't have is left off; the deck
+        // keeps the text. The warning names the slide and the text.
         let document = compile(
             "#set page(width: 960pt, height: 540pt)\n\
              #set text(font: \"DejaVu Sans Mono\")\n\
-             = Intro <intro>\n#link(<intro>)[Back to the start]\n",
+             = Intro <intro>\n#link((page: 9, x: 0pt, y: 0pt))[Back to the start]\n",
         );
         let warned = export(&document, &PptxOptions::default());
         assert!(warned.output.is_ok());

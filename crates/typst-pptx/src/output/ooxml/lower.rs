@@ -10,7 +10,7 @@
 //! - Paragraphs and text runs with styling
 
 use crate::model::{
-    Bullet, BulletKind, CellBorders, ImageFit, ParaAlign, ShapeKind, VAlign,
+    Bullet, BulletKind, CellBorders, Hyperlink, ImageFit, ParaAlign, ShapeKind, VAlign,
 };
 use crate::output::ir::{
     Chart, Frame, Group, Item, Paragraph, Picture, Shape, Table, TableCell, TableHAlign,
@@ -1310,12 +1310,36 @@ pub fn lower_text_run(run: &TextRun, rels: &mut RelationshipManager) -> Element 
     }
 
     // Hyperlink: after the fonts, as the schema orders `a:rPr`'s children.
-    if let Some(url) = &run.hyperlink {
-        let r_id = rels.add(RelType::Hyperlink, url.clone(), true);
-        r_pr = r_pr.hlink_click(&r_id);
+    if let Some(link) = &run.hyperlink {
+        r_pr = link_click(r_pr, link, rels);
     }
 
     a::r().with_child(r_pr.build()).with_child(a::t(&run.text))
+}
+
+/// A run's click action over its relationship: an external URL, or a jump
+/// to another slide of the deck.
+fn link_click(
+    r_pr: a::RPrBuilder,
+    link: &Hyperlink,
+    rels: &mut RelationshipManager,
+) -> a::RPrBuilder {
+    match link {
+        Hyperlink::Url(url) => {
+            let r_id = rels.add(RelType::Hyperlink, url.clone(), true);
+            r_pr.hlink_click(&r_id)
+        }
+        Hyperlink::Slide { slide } => {
+            let r_id = rels.add(RelType::Slide, slide_target(*slide), false);
+            r_pr.slide_jump_click(&r_id)
+        }
+    }
+}
+
+/// The target of a relationship from a slide to slide `number` (from 1),
+/// relative to the slides' folder, as `PowerPoint` writes it.
+pub fn slide_target(number: usize) -> String {
+    format!("slide{number}.xml")
 }
 
 // =============================================================================
@@ -1569,9 +1593,8 @@ fn lower_text_run_with_defaults(
     }
 
     // Hyperlinks still need relationship
-    if let Some(url) = &run.hyperlink {
-        let r_id = rels.add(RelType::Hyperlink, url.clone(), true);
-        r_pr = r_pr.hlink_click(&r_id);
+    if let Some(link) = &run.hyperlink {
+        r_pr = link_click(r_pr, link, rels);
     }
 
     a::r().with_child(r_pr.build()).with_child(a::t(&run.text))
@@ -1792,7 +1815,7 @@ mod tests {
                 runs: vec![TextRun {
                     text: "Link".to_string(),
                     style: default_text_style(),
-                    hyperlink: Some("https://example.com".to_string()),
+                    hyperlink: Some(Hyperlink::Url("https://example.com".to_string())),
                     is_line_break: false,
                 }],
             }],
@@ -1825,7 +1848,7 @@ mod tests {
                 color: Some(Rgb { r: 0, g: 0, b: 255 }),
                 ..default_text_style()
             },
-            hyperlink: Some("https://example.com".to_string()),
+            hyperlink: Some(Hyperlink::Url("https://example.com".to_string())),
             is_line_break: false,
         };
         let mut rels = RelationshipManager::new();
@@ -1844,6 +1867,30 @@ mod tests {
             ),
             "{xml}"
         );
+    }
+
+    #[test]
+    fn lower_text_run_jumps_to_a_slide() {
+        // A link to another slide: a slide relationship, inside the
+        // package, and the click action `PowerPoint` writes for it.
+        let run = TextRun {
+            text: "Results".to_string(),
+            style: default_text_style(),
+            hyperlink: Some(Hyperlink::Slide { slide: 3 }),
+            is_line_break: false,
+        };
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_text_run(&run, &mut rels));
+        assert!(
+            xml.contains(
+                "<a:hlinkClick r:id=\"rId1\" action=\"ppaction://hlinksldjump\"><a:extLst>"
+            ),
+            "{xml}"
+        );
+        let rels = serialize_fragment(&rels.to_rels_element());
+        assert!(rels.contains("Target=\"slide3.xml\""), "{rels}");
+        assert!(rels.contains("relationships/slide\""), "{rels}");
+        assert!(!rels.contains("TargetMode"), "{rels}");
     }
 
     #[test]
