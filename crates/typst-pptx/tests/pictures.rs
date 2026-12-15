@@ -4,7 +4,7 @@
 
 mod support;
 
-use support::{deck_fixture, elements, frame_pt};
+use support::{deck_fixture, elements, frame_pt, shapes};
 
 #[test]
 fn an_image_drawn_twice_is_stored_once() {
@@ -53,6 +53,128 @@ fn rectangles_and_lines_stay_shapes() {
         + slide.matches(r#"prst="ellipse""#).count()
         + slide.matches(r#"prst="roundRect""#).count();
     assert!(drawn >= 3, "{slide}");
+}
+
+#[test]
+fn dashed_strokes_keep_their_dashes() {
+    let deck = deck_fixture("flow/dashed_strokes.typ");
+    let slide = deck.slide(1);
+    // Every stroke is a shape of its own, none a picture.
+    assert!(elements(&slide, "p:pic").is_empty(), "{slide}");
+    let drawn = shapes(&slide);
+    let lines_in = |color: &str| -> Vec<String> {
+        drawn
+            .iter()
+            .filter(|sp| sp.contains(r#"prst="line""#) && sp.contains(color))
+            .flat_map(|sp| elements(sp, "a:ln"))
+            .collect()
+    };
+    let rect_in = |color: &str| -> String {
+        let found: Vec<String> = drawn
+            .iter()
+            .filter(|sp| sp.contains(r#"prst="rect""#) && sp.contains(color))
+            .flat_map(|sp| elements(sp, "a:ln"))
+            .collect();
+        assert_eq!(found.len(), 1, "one rectangle in {color}: {slide}");
+        found[0].clone()
+    };
+    // A line's dash: its preset, or its own pattern's dash/gap pairs.
+    let dash = |ln: &str| -> String {
+        if let Some((_, rest)) = ln.split_once(r#"<a:prstDash val=""#) {
+            return rest[..rest.find('"').unwrap()].to_string();
+        }
+        elements(ln, "a:ds")
+            .iter()
+            .map(|ds| {
+                let attr = |name: &str| {
+                    let (_, rest) = ds.split_once(&format!(r#"{name}=""#)).unwrap();
+                    rest[..rest.find('"').unwrap()].to_string()
+                };
+                format!("{}/{}", attr("d"), attr("sp"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // typst's named patterns, top to bottom, 2 pt wide, then "dashed" 6 pt
+    // wide and "densely-dash-dotted" 1 pt wide: a preset where it draws
+    // typst's lengths (in thousandths of a percent of the width), the
+    // pattern as it is otherwise. The dash comes after the line's fill.
+    let named = lines_in("1F4E79");
+    let dashes: Vec<String> = named.iter().map(|ln| dash(ln)).collect();
+    assert_eq!(
+        dashes,
+        [
+            "sysDot",
+            "100000/50000",
+            "100000/200000",
+            "150000/150000",
+            "150000/100000",
+            "150000/300000",
+            "150000/100000 100000/100000",
+            "50000/50000",
+            "sysDashDot",
+        ],
+        "{slide}"
+    );
+    for (ln, width) in
+        named.iter().zip(["25400"; 7].into_iter().chain(["76200", "12700"]))
+    {
+        assert!(
+            ln.starts_with(&format!(r#"<a:ln w="{width}" cap="flat"><a:solidFill>"#)),
+            "{ln}"
+        );
+        assert!(
+            ln.contains("</a:solidFill><a:prstDash")
+                || ln.contains("</a:solidFill><a:custDash"),
+            "{ln}"
+        );
+    }
+
+    // Any other pattern as it is, in line widths: (8pt, 3pt, 2pt, 3pt) on a
+    // line 2 pt wide.
+    let custom = lines_in("C00000");
+    assert_eq!(custom.len(), 1, "{slide}");
+    assert_eq!(dash(&custom[0]), "400000/150000 100000/150000");
+    // Round dots: dashes of no length (the shortest the schema takes) with
+    // round caps, 8 pt apart on a line 4 pt wide.
+    let dots = lines_in("548235");
+    assert_eq!(dots.len(), 1, "{slide}");
+    assert!(dots[0].contains(r#"cap="rnd""#), "{}", dots[0]);
+    assert_eq!(dash(&dots[0]), "1/200000");
+
+    // Rectangles: dashed, dotted over a fill (one shape), dash-dotted and
+    // a pattern of their own.
+    assert_eq!(dash(&rect_in("1F4E79")), "150000/150000");
+    assert_eq!(dash(&rect_in("C55A11")), "100000/80000");
+    assert!(
+        drawn.iter().any(|sp| sp.contains("DEEAF6") && sp.contains("C55A11")),
+        "{slide}"
+    );
+    assert_eq!(dash(&rect_in("7030A0")), "150000/100000 100000/100000");
+    assert_eq!(dash(&rect_in("C00000")), "400000/133333 66667/133333");
+
+    // The table's borders, 1 pt wide: every edge dashed, 3 pt on, 3 pt off.
+    let table = &elements(&slide, "a:tbl")[0];
+    let sides: Vec<String> = ["a:lnL", "a:lnR", "a:lnT", "a:lnB"]
+        .iter()
+        .flat_map(|tag| elements(table, tag))
+        .filter(|side| !side.contains("<a:noFill/>"))
+        .collect();
+    assert!(!sides.is_empty(), "{table}");
+    for side in &sides {
+        assert_eq!(dash(side), "300000/300000", "{side}");
+    }
+
+    // Nothing is reported as drawn solid.
+    assert!(
+        deck.report
+            .issues
+            .iter()
+            .all(|i| i.kind != typst_pptx::IssueKind::Stroke),
+        "{:?}",
+        deck.report.issues
+    );
 }
 
 #[test]

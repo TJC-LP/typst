@@ -1049,7 +1049,11 @@ fn border_side(side: &crate::model::BorderSide) -> Element {
         return a::no_border_line();
     }
     let (r, g, b) = side.color.map_or((0, 0, 0), |c| (c.r, c.g, c.b));
-    a::border_line(pt_to_emu(side.width_pt).max(1), r, g, b)
+    a::with_dash(
+        a::border_line(pt_to_emu(side.width_pt).max(1), r, g, b),
+        side.dash.as_ref(),
+        side.cap,
+    )
 }
 
 /// Lower a Shape to a `p:sp` element.
@@ -1108,7 +1112,11 @@ pub fn lower_shape(
     // Add stroke
     if let Some(stroke) = &shape.stroke {
         let (r, g, b) = stroke.color.map_or((0, 0, 0), |c| (c.r, c.g, c.b));
-        sp_pr = sp_pr.with_child(a::ln_with_fill(pt_to_emu(stroke.width_pt), r, g, b));
+        sp_pr = sp_pr.with_child(a::with_dash(
+            a::ln_with_fill(pt_to_emu(stroke.width_pt), r, g, b),
+            stroke.dash.as_ref(),
+            stroke.cap,
+        ));
     }
 
     let mut sp = p::sp()
@@ -1695,7 +1703,10 @@ mod tests {
     #![allow(clippy::default_trait_access)]
 
     use super::*;
-    use crate::model::{BaselineShift, Bullet, Fill, Rgb, Stroke};
+    use crate::model::{
+        BaselineShift, BorderSide, Bullet, DashStop, Fill, LineCap, LineDash, PresetDash,
+        Rgb, Stroke,
+    };
     use crate::output::ir::{Frame, ParaProps, TableHAlign, TableVAlign, TextStyle};
     use crate::output::ooxml::serialize::serialize_fragment;
 
@@ -2586,6 +2597,7 @@ mod tests {
             stroke: Some(Stroke {
                 width_pt: 2.0,
                 color: Some(Rgb { r: 0, g: 0, b: 0 }),
+                ..Stroke::default()
             }),
             fill: Some(Fill { color: Some(Rgb { r: 255, g: 255, b: 0 }) }),
             corner_radius_pt: None,
@@ -2603,6 +2615,62 @@ mod tests {
         assert!(xml.contains("<a:solidFill>"));
         assert!(xml.contains("val=\"FFFF00\"")); // Yellow fill
         assert!(xml.contains("<a:ln")); // Stroke
+    }
+
+    #[test]
+    fn lower_shape_writes_dash_after_the_fill() {
+        let lower = |dash: LineDash, cap: LineCap| {
+            let shape = Shape {
+                frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 100.0, h_pt: 0.0 },
+                kind: ShapeKind::Line,
+                stroke: Some(Stroke {
+                    width_pt: 2.0,
+                    color: Some(Rgb { r: 0x12, g: 0x34, b: 0x56 }),
+                    dash: Some(dash),
+                    cap: Some(cap),
+                }),
+                fill: None,
+                corner_radius_pt: None,
+                paragraphs: None,
+                text_style: None,
+            };
+            let mut ids = ShapeIdAllocator::new();
+            let mut rels = RelationshipManager::new();
+            serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels))
+        };
+
+        let xml = lower(LineDash::Preset(PresetDash::SysDot), LineCap::Round);
+        assert!(
+            xml.contains(
+                r#"<a:ln w="25400" cap="rnd"><a:solidFill><a:srgbClr val="123456"/></a:solidFill><a:prstDash val="sysDot"/></a:ln>"#
+            ),
+            "{xml}"
+        );
+
+        let custom =
+            vec![DashStop { dash: 2.0, space: 1.5 }, DashStop { dash: 0.5, space: 1.0 }];
+        let xml = lower(LineDash::Custom(custom), LineCap::Flat);
+        assert!(
+            xml.contains(
+                r#"cap="flat"><a:solidFill><a:srgbClr val="123456"/></a:solidFill><a:custDash><a:ds d="200000" sp="150000"/><a:ds d="50000" sp="100000"/></a:custDash></a:ln>"#
+            ),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn lower_table_writes_dashed_borders() {
+        let side = BorderSide {
+            width_pt: 1.0,
+            color: Some(Rgb { r: 0, g: 0, b: 0 }),
+            dash: Some(LineDash::Preset(PresetDash::Dash)),
+            cap: Some(LineCap::Flat),
+        };
+        let xml = serialize_fragment(&border_side(&side));
+        assert_eq!(
+            xml,
+            r#"<a:ln w="12700" cap="flat"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln>"#
+        );
     }
 
     #[test]

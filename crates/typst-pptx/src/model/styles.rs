@@ -249,13 +249,116 @@ pub enum ShapeKind {
 }
 
 /// Outline stroke applied to a shape border.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     /// Line width in points, written to `a:ln/@w` in EMU.
     pub width_pt: Pt,
     /// Line color (`a:ln/a:solidFill`); `None` lowers as black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// Dash pattern (`a:prstDash` or `a:custDash`); `None` is a solid line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineDash>,
+    /// Line cap (`a:ln/@cap`), the shape of each dash's ends; `None` leaves
+    /// it to the application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LineCap>,
+}
+
+/// A line's dash pattern.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LineDash {
+    /// A preset pattern (`a:prstDash`).
+    #[serde(rename = "preset")]
+    Preset(PresetDash),
+    /// A pattern of its own (`a:custDash`): dash and gap lengths in
+    /// multiples of the line width, repeated along the line.
+    #[serde(rename = "custom")]
+    Custom(Vec<DashStop>),
+}
+
+/// One dash and the gap after it, in multiples of the line width
+/// (`a:custDash/a:ds/@d` and `@sp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DashStop {
+    /// Dash length.
+    pub dash: f64,
+    /// Gap length.
+    pub space: f64,
+}
+
+/// A preset dash pattern (`a:prstDash/@val`), its lengths in multiples of
+/// the line width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresetDash {
+    /// `sysDot`: 1 on, 1 off.
+    #[serde(rename = "sysDot")]
+    SysDot,
+    /// `dot`: 1 on, 3 off.
+    #[serde(rename = "dot")]
+    Dot,
+    /// `sysDash`: 3 on, 1 off.
+    #[serde(rename = "sysDash")]
+    SysDash,
+    /// `dash`: 4 on, 3 off.
+    #[serde(rename = "dash")]
+    Dash,
+    /// `lgDash`: 8 on, 3 off.
+    #[serde(rename = "lgDash")]
+    LgDash,
+    /// `sysDashDot`: 3 on, 1 off, 1 on, 1 off.
+    #[serde(rename = "sysDashDot")]
+    SysDashDot,
+    /// `dashDot`: 4 on, 3 off, 1 on, 3 off.
+    #[serde(rename = "dashDot")]
+    DashDot,
+    /// `lgDashDot`: 8 on, 3 off, 1 on, 3 off.
+    #[serde(rename = "lgDashDot")]
+    LgDashDot,
+}
+
+impl PresetDash {
+    /// The `a:prstDash/@val` value.
+    #[must_use]
+    pub const fn ooxml(self) -> &'static str {
+        match self {
+            Self::SysDot => "sysDot",
+            Self::Dot => "dot",
+            Self::SysDash => "sysDash",
+            Self::Dash => "dash",
+            Self::LgDash => "lgDash",
+            Self::SysDashDot => "sysDashDot",
+            Self::DashDot => "dashDot",
+            Self::LgDashDot => "lgDashDot",
+        }
+    }
+}
+
+/// The shape of a line's ends, and of each dash's (`a:ln/@cap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineCap {
+    /// `flat`: ends where the line does.
+    #[default]
+    #[serde(rename = "flat")]
+    Flat,
+    /// `rnd`: a half circle past the end.
+    #[serde(rename = "round")]
+    Round,
+    /// `sq`: a half square past the end.
+    #[serde(rename = "square")]
+    Square,
+}
+
+impl LineCap {
+    /// The `a:ln/@cap` value.
+    #[must_use]
+    pub const fn ooxml(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Round => "rnd",
+            Self::Square => "sq",
+        }
+    }
 }
 
 /// Solid fill for shapes and table cells.
@@ -393,15 +496,21 @@ pub struct CellBorders {
     pub bottom: Option<BorderSide>,
 }
 
-/// A single border side (width + color). A width of 0 is no line at all
-/// (`a:noFill`), not the thinnest one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A single border side (width, color and dash). A width of 0 is no line at
+/// all (`a:noFill`), not the thinnest one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BorderSide {
     /// Border width in points, written to the side's `@w` in EMU (clamped to at least 1 EMU).
     pub width_pt: Pt,
     /// Border color (`a:solidFill/a:srgbClr`); `None` lowers as black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// Dash pattern (`a:prstDash` or `a:custDash`); `None` is a solid line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineDash>,
+    /// Line cap (`@cap`); `None` leaves it to the application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LineCap>,
 }
 
 // ---------------------------------------------------------------------------

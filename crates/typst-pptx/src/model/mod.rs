@@ -37,10 +37,11 @@ pub use stages::{
     SlidePlan, TemplateIdentity, ThemeModel,
 };
 pub use styles::{
-    BaselineShift, BorderSide, Bullet, BulletKind, CellBorders, CellMargins,
-    EmbeddedMedia, Fill, ImageFit, ParaAlign, ParaProps, Paragraph, PlaceholderContent,
-    Rgb, ShapeKind, ShapeTextStyle, Stroke, TableCell, TemplateContext, TemplateLayout,
-    TemplatePlaceholder, TemplatePlaceholderKind, TextRun, TextStyle, VAlign,
+    BaselineShift, BorderSide, Bullet, BulletKind, CellBorders, CellMargins, DashStop,
+    EmbeddedMedia, Fill, ImageFit, LineCap, LineDash, ParaAlign, ParaProps, Paragraph,
+    PlaceholderContent, PresetDash, Rgb, ShapeKind, ShapeTextStyle, Stroke, TableCell,
+    TemplateContext, TemplateLayout, TemplatePlaceholder, TemplatePlaceholderKind,
+    TextRun, TextStyle, VAlign,
 };
 
 #[cfg(test)]

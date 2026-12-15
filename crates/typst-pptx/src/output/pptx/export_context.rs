@@ -443,7 +443,7 @@ fn item_from_model(
         } => Ok(Item::Shape(Shape {
             frame: frame_from_rect(*bounds),
             kind: *kind,
-            stroke: *stroke,
+            stroke: stroke.clone(),
             fill: *fill,
             corner_radius_pt: *corner_radius_pt,
             paragraphs: (!paragraphs.is_empty())

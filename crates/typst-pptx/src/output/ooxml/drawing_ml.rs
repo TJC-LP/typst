@@ -12,6 +12,7 @@
 use super::core::{Element, ElementContent, Emu};
 use super::namespaces::prefix::{A, A16, AHYP};
 use super::namespaces::uri;
+use crate::model::{LineCap, LineDash};
 
 // =============================================================================
 // Transform and Geometry
@@ -123,6 +124,48 @@ pub fn ln(width_emu: Emu) -> Element {
 #[must_use]
 pub fn ln_with_fill(width_emu: Emu, r: u8, g: u8, b: u8) -> Element {
     ln(width_emu).with_child(solid_fill_rgb(r, g, b))
+}
+
+/// Give a line (`a:ln`, or a table cell's `a:lnL` etc., which already holds
+/// its fill) a dash pattern and a cap. `CT_LineProperties` takes the dash
+/// right after the fill, ahead of the join and the arrow ends, which these
+/// lines don't have.
+#[must_use]
+pub fn with_dash(
+    line: Element,
+    dash: Option<&LineDash>,
+    cap: Option<LineCap>,
+) -> Element {
+    let line = match cap {
+        Some(cap) => line.with_attr("cap", cap.ooxml()),
+        None => line,
+    };
+    match dash {
+        None => line,
+        Some(LineDash::Preset(preset)) => line.with_child(
+            Element::empty(Some(A), "prstDash").with_attr("val", preset.ooxml()),
+        ),
+        Some(LineDash::Custom(stops)) => line.with_child(stops.iter().fold(
+            Element::new(Some(A), "custDash"),
+            |cust, stop| {
+                cust.with_child(
+                    Element::empty(Some(A), "ds")
+                        .with_attr("d", line_width_percent(stop.dash))
+                        .with_attr("sp", line_width_percent(stop.space)),
+                )
+            },
+        )),
+    }
+}
+
+/// A length in multiples of the line width as `ST_PositivePercentage`:
+/// thousandths of a percent, so 100000 is one line width. The schema takes
+/// no 0, so a dash of no length (a dot, with round caps) is the shortest it
+/// takes.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to u32's range
+fn line_width_percent(widths: f64) -> String {
+    let value = (widths * 100_000.0).round().clamp(1.0, f64::from(i32::MAX));
+    (value as u32).to_string()
 }
 
 // =============================================================================

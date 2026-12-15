@@ -1,9 +1,9 @@
 //! Geometry, colours, fonts and run styles, from what typst drew.
 
 use typst::text::{FontInstance, FontStretch, FontStyle, TextItem};
-use typst::visualize::{Color, Curve, CurveItem, Paint};
+use typst::visualize::{Color, Curve, CurveItem, FixedStroke, Paint};
 
-use crate::model::Rgb;
+use crate::model::{DashStop, LineCap, LineDash, PresetDash, Rgb};
 
 /// A rectangle in pt, from the page's top-left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -471,10 +471,166 @@ pub fn round_rect_size(curve: &Curve) -> Option<(f64, f64, f64, f64, f64)> {
     (straight && r > 0.0 && x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0, r))
 }
 
+/// `PowerPoint`'s preset dash patterns, in multiples of the line width.
+const PRESET_DASHES: [(&[f64], PresetDash); 8] = [
+    (&[1.0, 1.0], PresetDash::SysDot),
+    (&[1.0, 3.0], PresetDash::Dot),
+    (&[3.0, 1.0], PresetDash::SysDash),
+    (&[4.0, 3.0], PresetDash::Dash),
+    (&[8.0, 3.0], PresetDash::LgDash),
+    (&[3.0, 1.0, 1.0, 1.0], PresetDash::SysDashDot),
+    (&[4.0, 3.0, 1.0, 3.0], PresetDash::DashDot),
+    (&[8.0, 3.0, 1.0, 3.0], PresetDash::LgDashDot),
+];
+
+/// How far a preset's lengths may be from the pattern's, each a share of
+/// the pattern's own, for the preset to draw it.
+const PRESET_TOLERANCE: f64 = 0.15;
+
+/// A dashed stroke's pattern and cap, or `None` for a solid one. typst
+/// draws its dashes in lengths of their own (a named pattern such as
+/// `"dashed"` in fixed pt, its dots as long as the line is wide), while a
+/// preset's lengths grow with the line's width: a pattern is written as a
+/// preset only where that draws its lengths, and as it is otherwise, in
+/// line widths. `PowerPoint` has no dash phase: the pattern starts at the
+/// line's start.
+pub fn line_dash(stroke: &FixedStroke) -> Option<(LineDash, LineCap)> {
+    let dash = stroke.dash.as_ref()?;
+    let width = stroke.thickness.to_pt();
+    let array: Vec<f64> = dash.array.iter().map(|l| l.to_pt().max(0.0)).collect();
+    if width <= 0.0 || array.iter().sum::<f64>() <= 0.0 {
+        return None;
+    }
+    let cap = match stroke.cap {
+        typst::visualize::LineCap::Butt => LineCap::Flat,
+        typst::visualize::LineCap::Round => LineCap::Round,
+        typst::visualize::LineCap::Square => LineCap::Square,
+    };
+    // Dash, gap, dash, gap ...: an odd-length pattern runs twice, so its
+    // second round starts with a gap.
+    let repeat = if array.len() % 2 == 1 { 2 } else { 1 };
+    let lengths: Vec<f64> = array
+        .iter()
+        .cycle()
+        .take(array.len() * repeat)
+        .map(|l| l / width)
+        .collect();
+    let preset = PRESET_DASHES.iter().find(|(preset, _)| {
+        preset.len() == lengths.len()
+            && preset
+                .iter()
+                .zip(&lengths)
+                .all(|(p, l)| (p - l).abs() <= PRESET_TOLERANCE * l)
+    });
+    if let Some(&(_, preset)) = preset {
+        return Some((LineDash::Preset(preset), cap));
+    }
+    let stops = lengths
+        .chunks_exact(2)
+        .map(|pair| DashStop { dash: pair[0], space: pair[1] })
+        .collect();
+    Some((LineDash::Custom(stops), cap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use typst::layout::{Abs, Size};
+    use typst::visualize::DashPattern;
+
+    fn stroke(width: f64, array: &[f64]) -> FixedStroke {
+        FixedStroke {
+            thickness: Abs::pt(width),
+            dash: Some(DashPattern {
+                array: array.iter().map(|&l| Abs::pt(l)).collect(),
+                phase: Abs::zero(),
+            }),
+            ..FixedStroke::default()
+        }
+    }
+
+    fn written(width: f64, array: &[f64]) -> LineDash {
+        line_dash(&stroke(width, array)).expect("dashed").0
+    }
+
+    fn custom(stops: &[(f64, f64)]) -> LineDash {
+        LineDash::Custom(
+            stops.iter().map(|&(dash, space)| DashStop { dash, space }).collect(),
+        )
+    }
+
+    #[test]
+    fn presets_where_they_draw_the_pattern() {
+        // "densely-dotted" (a dot, 1 pt) and "densely-dash-dotted" (3 pt,
+        // 1 pt, a dot, 1 pt) at 1 pt: exactly sysDot and sysDashDot.
+        assert_eq!(written(1.0, &[1.0, 1.0]), LineDash::Preset(PresetDash::SysDot));
+        assert_eq!(
+            written(1.0, &[3.0, 1.0, 1.0, 1.0]),
+            LineDash::Preset(PresetDash::SysDashDot)
+        );
+        // "dotted" (a dot, 2 pt) at 2 pt: sysDot.
+        assert_eq!(written(2.0, &[2.0, 2.0]), LineDash::Preset(PresetDash::SysDot));
+        // Within the tolerance: dash (4, 3).
+        assert_eq!(written(1.0, &[4.4, 3.2]), LineDash::Preset(PresetDash::Dash));
+        // A pattern of the same shape at another width: (8, 3) widths.
+        assert_eq!(written(0.5, &[4.0, 1.5]), LineDash::Preset(PresetDash::LgDash));
+    }
+
+    #[test]
+    fn thin_and_thick_named_dashes_keep_their_lengths() {
+        // "dashed" (3 pt, 3 pt): not dash's (4, 3) widths at 1 pt, nor its
+        // 24 pt dashes at 6 pt.
+        assert_eq!(written(1.0, &[3.0, 3.0]), custom(&[(3.0, 3.0)]));
+        assert_eq!(written(6.0, &[3.0, 3.0]), custom(&[(0.5, 0.5)]));
+        assert_eq!(written(30.0, &[3.0, 3.0]), custom(&[(0.1, 0.1)]));
+        // "dotted" 3 pt wide: 3 pt dots 2 pt apart, not sysDash.
+        assert_eq!(written(3.0, &[3.0, 2.0]), custom(&[(1.0, 2.0 / 3.0)]));
+        // "dotted" and "loosely-dotted" at 1 pt and 0.5 pt.
+        assert_eq!(written(1.0, &[1.0, 2.0]), custom(&[(1.0, 2.0)]));
+        assert_eq!(written(0.5, &[0.5, 4.0]), custom(&[(1.0, 8.0)]));
+        // "dash-dotted" at 1 pt.
+        assert_eq!(
+            written(1.0, &[3.0, 2.0, 1.0, 2.0]),
+            custom(&[(3.0, 2.0), (1.0, 2.0)])
+        );
+    }
+
+    #[test]
+    fn other_dashes_are_kept_in_line_widths() {
+        let Some((LineDash::Custom(stops), LineCap::Flat)) =
+            line_dash(&stroke(2.0, &[8.0, 2.0]))
+        else {
+            panic!("a custom dash");
+        };
+        assert_eq!(stops, [DashStop { dash: 4.0, space: 1.0 }]);
+        // An odd-length pattern runs twice.
+        let Some((LineDash::Custom(stops), _)) =
+            line_dash(&stroke(1.0, &[4.0, 1.0, 2.0]))
+        else {
+            panic!("a custom dash");
+        };
+        assert_eq!(
+            stops,
+            [
+                DashStop { dash: 4.0, space: 1.0 },
+                DashStop { dash: 2.0, space: 4.0 },
+                DashStop { dash: 1.0, space: 2.0 }
+            ]
+        );
+        // No dashes at all: solid.
+        assert!(line_dash(&stroke(1.0, &[])).is_none());
+        assert!(line_dash(&FixedStroke::default()).is_none());
+    }
+
+    #[test]
+    fn round_caps_are_kept() {
+        let mut dotted = stroke(4.0, &[0.0, 8.0]);
+        dotted.cap = typst::visualize::LineCap::Round;
+        assert!(matches!(
+            line_dash(&dotted),
+            Some((LineDash::Custom(_), LineCap::Round))
+        ));
+    }
 
     #[test]
     fn tracking_needs_agreement() {

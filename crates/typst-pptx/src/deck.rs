@@ -366,8 +366,15 @@ impl Assets {
                 DeckItem::Shape {
                     bounds: model_rect(rect),
                     kind,
-                    stroke: stroke
-                        .map(|(width_pt, color)| Stroke { width_pt, color: Some(color) }),
+                    stroke: stroke.map(|outline| {
+                        let (dash, cap) = outline.dash.unzip();
+                        Stroke {
+                            width_pt: outline.width,
+                            color: Some(outline.color),
+                            dash,
+                            cap,
+                        }
+                    }),
                     fill: fill.map(|color| Fill { color: Some(color) }),
                     corner_radius_pt: corner_radius,
                     paragraphs: vec![],
@@ -906,10 +913,10 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
             for (k, slot) in
                 row.iter_mut().enumerate().take(last_column).skip(cell.column)
             {
-                // An edge typst drew no stroke on has no line.
-                let none = BorderSide { width_pt: 0.0, color: None };
-                let side =
-                    |on: bool, b: Option<BorderSide>| on.then(|| b.unwrap_or(none));
+                // An edge typst drew no stroke on has no line (no width).
+                let side = |on: bool, b: &Option<BorderSide>| {
+                    on.then(|| b.clone().unwrap_or_default())
+                };
                 // A merged cell is drawn with its first cell's properties
                 // (the `gridSpan`/`rowSpan` one): that cell holds all four
                 // of the merged cell's edges, its right and bottom ones too,
@@ -917,10 +924,10 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
                 // The covered cells keep the edges they lie on.
                 let first = k == cell.column && r == cell.row;
                 let borders = CellBorders {
-                    left: side(k == cell.column, cell.borders.left),
-                    right: side(first || k + 1 == last_column, cell.borders.right),
-                    top: side(r == cell.row, cell.borders.top),
-                    bottom: side(first || r + 1 == last_row, cell.borders.bottom),
+                    left: side(k == cell.column, &cell.borders.left),
+                    right: side(first || k + 1 == last_column, &cell.borders.right),
+                    top: side(r == cell.row, &cell.borders.top),
+                    bottom: side(first || r + 1 == last_row, &cell.borders.bottom),
                 };
                 *slot = TableCell {
                     fill: cell.fill,

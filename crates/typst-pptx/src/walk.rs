@@ -41,7 +41,8 @@ use typst_layout::{Page, PagedDocument};
 
 use crate::direct::DirectBox;
 use crate::model::{
-    BorderSide, CellBorders, DslChartSpec, ParaAlign, Rgb, ShapeKind, VAlign,
+    BorderSide, CellBorders, DslChartSpec, LineCap, LineDash, ParaAlign, Rgb, ShapeKind,
+    VAlign,
 };
 use crate::number;
 use crate::output::ooxml::serialize::is_xml_char;
@@ -308,6 +309,15 @@ pub(crate) struct Marker {
     pub label: bool,
 }
 
+/// A shape's outline: its width in pt, its colour, and its dash pattern
+/// and cap when it is dashed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Outline {
+    pub width: f64,
+    pub color: Rgb,
+    pub dash: Option<(LineDash, LineCap)>,
+}
+
 /// A shape or an image, in frame order. `placeholder`: the labelled
 /// placeholder it is drawn in, if any.
 pub(crate) enum Graphic {
@@ -316,7 +326,7 @@ pub(crate) enum Graphic {
         rect: Rect,
         kind: ShapeKind,
         fill: Option<Rgb>,
-        stroke: Option<(f64, Rgb)>,
+        stroke: Option<Outline>,
         corner_radius: Option<f64>,
         placeholder: Option<String>,
     },
@@ -1544,13 +1554,18 @@ impl Walker {
             None => Ok(None),
             Some(stroke) => match style::paint_color(&stroke.paint) {
                 PaintColor::Solid(rgb, 255) => {
-                    if stroke.dash.is_some() {
+                    if stroke.dash.as_ref().is_some_and(|d| d.phase.to_pt().abs() > 1e-6)
+                    {
                         self.issue(
                             IssueKind::Stroke,
-                            "a dashed stroke is drawn solid (the deck model has no dash)",
+                            "a dashed stroke's dash phase is dropped: its dashes start where the line does",
                         );
                     }
-                    Ok(Some((stroke.thickness.to_pt() * scale.unwrap_or(1.0), rgb)))
+                    Ok(Some(Outline {
+                        width: stroke.thickness.to_pt() * scale.unwrap_or(1.0),
+                        color: rgb,
+                        dash: style::line_dash(stroke),
+                    }))
                 }
                 PaintColor::Solid(..) => Err("a translucent stroke"),
                 PaintColor::Gradient(_) => Err("a gradient stroke"),
@@ -1573,7 +1588,7 @@ impl Walker {
                             size.y.to_pt() * scale,
                         )
                         .normalized();
-                        Some((rect, ShapeKind::Rect, *fill, *stroke, None))
+                        Some((rect, ShapeKind::Rect, *fill, stroke.clone(), None))
                     }
                     Geometry::Line(end) => {
                         let (dx, dy) = (end.x.to_pt() * scale, end.y.to_pt() * scale);
@@ -1584,7 +1599,7 @@ impl Walker {
                             let rect =
                                 Rect::new(origin.x.to_pt(), origin.y.to_pt(), dx, dy)
                                     .normalized();
-                            (rect, ShapeKind::Line, None, *stroke, None)
+                            (rect, ShapeKind::Line, None, stroke.clone(), None)
                         })
                     }
                     Geometry::Curve(curve) => style::ellipse_size(curve)
@@ -1601,7 +1616,7 @@ impl Walker {
                                 w * scale,
                                 h * scale,
                             );
-                            (rect, kind, *fill, *stroke, radius)
+                            (rect, kind, *fill, stroke.clone(), radius)
                         }),
                 }
             }
@@ -1621,7 +1636,7 @@ impl Walker {
             // typst draws a rounded rectangle's fill and its stroke as two
             // shapes, one right after the other: the deck draws one.
             let close = |a: f64, b: f64| (a - b).abs() < 0.01;
-            if let (None, Some(_)) = (fill, stroke)
+            if let (None, Some(_)) = (fill, &stroke)
                 && let Some(Graphic::Shape {
                     order: before,
                     rect: filled,
@@ -2266,16 +2281,16 @@ impl Walker {
         let graphics = &self.pages.get(&page)?.graphics;
         let in_cell = graphics.iter().any(|g| mine(g, true));
         // The strokes along each cell's edges.
-        let lines: Vec<(Rect, f64, Rgb)> = graphics
+        let lines: Vec<(Rect, &Outline)> = graphics
             .iter()
             .filter(|g| mine(g, false))
             .filter_map(|g| match g {
                 Graphic::Shape {
                     rect,
                     kind: ShapeKind::Line,
-                    stroke: Some((width, color)),
+                    stroke: Some(outline),
                     ..
-                } => Some((*rect, *width, *color)),
+                } => Some((*rect, outline)),
                 _ => None,
             })
             .collect();
@@ -2563,27 +2578,34 @@ impl Grid {
 
 /// The strokes typst drew along a cell's edges: a horizontal or vertical
 /// line on an edge that covers at least half of it.
-fn borders(cell: Rect, lines: &[(Rect, f64, Rgb)]) -> CellBorders {
+fn borders(cell: Rect, lines: &[(Rect, &Outline)]) -> CellBorders {
     let mut borders = CellBorders::default();
-    for &(line, width, color) in lines {
-        let side = Some(BorderSide { width_pt: width, color: Some(color) });
+    for &(line, outline) in lines {
+        let width = outline.width;
+        let (dash, cap) = outline.dash.clone().unzip();
+        let side = Some(BorderSide {
+            width_pt: width,
+            color: Some(outline.color),
+            dash,
+            cap,
+        });
         let near = |a: f64, b: f64| (a - b).abs() <= 0.5 + width / 2.0;
         let covers = |from: f64, to: f64, start: f64, len: f64| {
             (to.min(start + len) - from.max(start)) >= len / 2.0
         };
         if line.h < 0.01 && covers(line.x, line.right(), cell.x, cell.w) {
             if near(line.y, cell.y) {
-                borders.top = side;
+                borders.top = side.clone();
             }
             if near(line.y, cell.bottom()) {
-                borders.bottom = side;
+                borders.bottom = side.clone();
             }
         } else if line.w < 0.01 && covers(line.y, line.bottom(), cell.y, cell.h) {
             if near(line.x, cell.x) {
-                borders.left = side;
+                borders.left = side.clone();
             }
             if near(line.x, cell.right()) {
-                borders.right = side;
+                borders.right = side.clone();
             }
         }
     }
