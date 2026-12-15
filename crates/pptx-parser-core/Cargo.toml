@@ -1,0 +1,19 @@
+[package]
+name = "pptx-parser-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PPTX template and theme parsing"
+keywords = ["pptx", "powerpoint", "ooxml", "parser", "template"]
+categories = ["parsing", "wasm"]
+
+[dependencies]
+quick-xml.workspace = true
+zip = { workspace = true }
+ciborium.workspace = true
+libm.workspace = true
+
+[lints]
+workspace = true

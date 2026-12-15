@@ -1,0 +1,21 @@
+[package]
+name = "drawingml-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Spec-faithful DrawingML chart types, parser, and serializer for ECMA-376 compliance"
+keywords = ["drawingml", "ooxml", "charts", "ecma-376", "xml"]
+categories = ["parsing", "encoding"]
+
+[dependencies]
+quick-xml.workspace = true
+serde.workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[lints]
+workspace = true

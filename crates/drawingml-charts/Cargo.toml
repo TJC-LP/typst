@@ -1,0 +1,44 @@
+[package]
+name = "drawingml-charts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "DrawingML chart parser and renderer with PowerPoint-exact fidelity"
+keywords = ["charts", "powerpoint", "drawingml", "ooxml", "visualization"]
+categories = ["parsing", "visualization", "graphics"]
+
+[features]
+default = []
+wasm = ["ciborium"]
+
+[dependencies]
+# XML parsing
+quick-xml.workspace = true
+
+# Error handling (thiserror works in WASM, anyhow does not)
+thiserror.workspace = true
+
+# Serialization (required for AST and WASM theme data)
+serde.workspace = true
+
+# SVG output
+svg.workspace = true
+
+# CBOR serialization for WASM (optional)
+ciborium = { workspace = true, optional = true }
+
+# Shared types with pptx-parser-core (Rgb, ColorScheme)
+pptx-parser-core.workspace = true
+
+# Deterministic floating-point math
+libm.workspace = true
+typst-utils = { workspace = true }
+
+# Native-only: anyhow for richer error context
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true

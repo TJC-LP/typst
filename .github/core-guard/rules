@@ -1,0 +1,40 @@
+# Which of upstream Typst's files this fork may change, and how.
+# Checked by check.sh in CI. Anything not allowed here fails the check.
+#
+# `upstream` names the typst/typst commit this fork is based on. When
+# upstream Typst is merged in, set it to the merged commit.
+#
+# Every other line is `<rule> <path>`; a path ending in `/` covers
+# everything under it, and the first matching line wins.
+#   ours      our own files: any change
+#   any       an upstream file we change: any change
+#   add-only  an upstream file we change: lines may be added, not removed
+#   lock      Cargo.lock: packages may be added; upstream's keep their versions
+# A line that matches no changed file also fails the check, so the list
+# stays exactly as wide as the fork's changes.
+
+upstream 9dfd3a08500b7896045f907433cf7b4b02434fad
+
+ours      .github/core-guard/
+ours      .github/fork-release/
+ours      .github/workflows/fork-release.yml
+ours      crates/drawingml-charts/
+ours      crates/drawingml-core/
+ours      crates/pptx-parser-core/
+ours      crates/typst-pptx/
+ours      crates/typst-cli/src/pptx.rs
+ours      crates/typst-cli/src/pptx_args.rs
+ours      crates/typst-cli/tests/pptx.rs
+ours      tools/pptx-validate/
+
+any       crates/typst-cli/Cargo.toml
+any       crates/typst-cli/src/args.rs
+any       crates/typst-cli/src/compile.rs
+any       crates/typst-cli/src/main.rs
+
+add-only  .github/workflows/ci.yml
+add-only  .github/workflows/docker-image.yml
+add-only  .github/workflows/release.yml
+add-only  Cargo.toml
+
+lock      Cargo.lock

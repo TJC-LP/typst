@@ -18,6 +18,9 @@ use semver::Version;
 use serde::Serialize;
 use typst_utils::display_possible_values;
 
+#[path = "pptx_args.rs"]
+pub mod pptx;
+
 /// The character typically used to separate path components
 /// in environment variables.
 const ENV_PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
@@ -99,6 +102,10 @@ pub enum Command {
 
     /// Lists all discovered fonts in system and custom font paths.
     Fonts(FontsCommand),
+
+    /// Exports PPTX decks with checks, verifies them, and lists a
+    /// template's layouts.
+    Pptx(pptx::PptxCommand),
 
     /// Self update the Typst CLI.
     #[cfg_attr(not(feature = "self-update"), clap(hide = true))]
@@ -296,8 +303,8 @@ pub struct CompileArgs {
     #[clap(value_parser = input_value_parser(), value_hint = ValueHint::FilePath)]
     pub input: Input,
 
-    /// Path to output file (PDF, PNG, SVG, or HTML). Use `-` to write output to
-    /// stdout.
+    /// Path to output file (PDF, PNG, SVG, PPTX, or HTML). Use `-` to write
+    /// output to stdout.
     ///
     /// For output formats emitting one file per page (PNG & SVG), a page number
     /// template must be present if the source document renders to multiple
@@ -352,9 +359,12 @@ pub struct CompileArgs {
     #[arg(long = "no-pdf-tags")]
     pub no_pdf_tags: bool,
 
-    /// The PPI (pixels per inch) to use for PNG export.
-    #[arg(long = "ppi", default_value_t = 144.0)]
-    pub ppi: f64,
+    /// The PPI (pixels per inch) to use for PNG export, and for what PPTX
+    /// export draws as a picture.
+    ///
+    /// [default: 144 for PNG, 192 for PPTX]
+    #[arg(long = "ppi")]
+    pub ppi: Option<f64>,
 
     /// File path to which a Makefile with the current compilation's
     /// dependencies will be written.
@@ -592,6 +602,7 @@ pub enum OutputFormat {
     Pdf,
     Png,
     Svg,
+    Pptx,
     Html,
     Bundle,
 }
@@ -599,7 +610,7 @@ pub enum OutputFormat {
 impl OutputFormat {
     /// Whether this format results in a `PagedDocument`.
     pub fn is_paged(&self) -> bool {
-        matches!(self, Self::Pdf | Self::Png | Self::Svg)
+        matches!(self, Self::Pdf | Self::Png | Self::Svg | Self::Pptx)
     }
 }
 
