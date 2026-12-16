@@ -404,6 +404,7 @@ impl Assets {
                     reversed,
                     paragraphs: vec![],
                     text_style: None,
+                    rotation_deg: 0.0,
                 }
             }
             Graphic::Picture { rect, ext, bytes, .. } => {
@@ -437,6 +438,7 @@ impl Assets {
             bounds: model_rect(rect),
             fit: ImageFit::Stretch,
             embedded: None,
+            rotation_deg: 0.0,
         }
     }
 }

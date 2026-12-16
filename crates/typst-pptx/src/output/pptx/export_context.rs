@@ -471,7 +471,7 @@ fn item_from_model(
                 .map(Box::new);
             Ok(Item::TextBox(text_box))
         }
-        DeckItem::Picture { asset, bounds, fit, .. } => {
+        DeckItem::Picture { asset, bounds, fit, rotation_deg, .. } => {
             let media_id =
                 payloads.media_ids.get(asset.as_str()).copied().with_context(|| {
                     format!(
@@ -486,6 +486,7 @@ fn item_from_model(
                 natural_w_pt: None,
                 natural_h_pt: None,
                 alt: None,
+                rotation_deg: *rotation_deg,
             }))
         }
         DeckItem::Shape {
@@ -497,6 +498,7 @@ fn item_from_model(
             reversed,
             paragraphs,
             text_style,
+            rotation_deg,
         } => Ok(Item::Shape(Shape {
             frame: frame_from_rect(*bounds),
             kind: *kind,
@@ -507,6 +509,7 @@ fn item_from_model(
             paragraphs: (!paragraphs.is_empty())
                 .then(|| paragraphs.iter().map(Paragraph::from).collect()),
             text_style: *text_style,
+            rotation_deg: *rotation_deg,
         })),
         DeckItem::Chart { asset, bounds } => {
             let chart_id =
@@ -611,6 +614,7 @@ fn placeholder_content_item_from_model(
             autofit,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         })),
         PlaceholderContent::Table {
             grid,
@@ -645,6 +649,7 @@ fn placeholder_content_item_from_model(
                 natural_w_pt: None,
                 natural_h_pt: None,
                 alt: None,
+                rotation_deg: 0.0,
             }))
         }
         PlaceholderContent::FieldElement { field_type } => {
@@ -667,6 +672,7 @@ fn textbox_from_model(
         autofit: textbox.autofit,
         insets: textbox.insets,
         fallback: None,
+        rotation_deg: textbox.rotation_deg,
     }
 }
 
@@ -898,6 +904,7 @@ mod tests {
                     autofit: false,
                     insets: None,
                     fallback: None,
+                    rotation_deg: 0.0,
                 })],
             }],
             assets: AssetStore::default(),
@@ -1137,6 +1144,7 @@ mod tests {
                     autofit: true,
                     insets: None,
                     fallback: None,
+                    rotation_deg: 0.0,
                 })],
             }],
             assets: AssetStore::default(),

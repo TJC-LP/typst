@@ -58,6 +58,28 @@ pub fn xfrm(x: Emu, y: Emu, cx: Emu, cy: Emu) -> Element {
         .with_child(ext(cx, cy))
 }
 
+/// Create `a:xfrm` element turned `degrees` clockwise about its centre
+/// (`@rot`, in 60000ths of a degree); 0 writes no turn.
+#[must_use]
+pub fn xfrm_rotated(x: Emu, y: Emu, cx: Emu, cy: Emu, degrees: f64) -> Element {
+    let xfrm = xfrm(x, y, cx, cy);
+    match rotation_angle(degrees) {
+        0 => xfrm,
+        rot => xfrm.with_attr("rot", rot.to_string()),
+    }
+}
+
+/// A clockwise turn as `ST_Angle`: 60000ths of a degree, from 0 up to a
+/// full turn.
+#[allow(clippy::cast_possible_truncation)] // within a full turn
+fn rotation_angle(degrees: f64) -> i64 {
+    const TURN: i64 = 360 * 60_000;
+    if !degrees.is_finite() {
+        return 0;
+    }
+    ((degrees * 60_000.0).round() as i64).rem_euclid(TURN)
+}
+
 /// Create `a:prstGeom` element (preset geometry).
 #[must_use]
 pub fn prst_geom(preset: &str) -> Element {

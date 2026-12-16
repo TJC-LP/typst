@@ -65,6 +65,8 @@ pub struct TextBox {
     /// What readers without Office Math show instead, when the box holds an
     /// equation: a picture of it.
     pub fallback: Option<Box<Item>>,
+    /// Clockwise turn in degrees about the frame's centre; 0 is upright.
+    pub rotation_deg: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +78,8 @@ pub struct Picture {
     pub natural_w_pt: Option<f64>,
     pub natural_h_pt: Option<f64>,
     pub alt: Option<String>,
+    /// Clockwise turn in degrees about the frame's centre; 0 is upright.
+    pub rotation_deg: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +96,8 @@ pub struct Shape {
     pub paragraphs: Option<Vec<Paragraph>>,
     /// Text styling options for shape text
     pub text_style: Option<ShapeTextStyle>,
+    /// Clockwise turn in degrees about the frame's centre; 0 is upright.
+    pub rotation_deg: f64,
 }
 
 /// Horizontal alignment for tables within placeholders.

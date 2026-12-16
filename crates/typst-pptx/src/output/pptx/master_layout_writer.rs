@@ -417,6 +417,7 @@ mod tests {
                     natural_w_pt: None,
                     natural_h_pt: None,
                     alt: None,
+                    rotation_deg: 0.0,
                 })],
                 layouts: vec![layout("One"), layout("Two")],
                 body_style_levels: None,

@@ -824,6 +824,10 @@ pub enum DeckItem {
         /// Image bytes carried inline; `None` defers to the asset store.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         embedded: Option<EmbeddedMedia>,
+        /// Clockwise turn in degrees about the centre of `bounds`
+        /// (`a:xfrm/@rot`); 0 is upright.
+        #[serde(default, skip_serializing_if = "is_upright")]
+        rotation_deg: f64,
     },
     /// Geometric shape with optional text.
     Shape {
@@ -851,6 +855,10 @@ pub enum DeckItem {
         /// Anchor and alignment of the shape text; `None` anchors it in the middle.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text_style: Option<ShapeTextStyle>,
+        /// Clockwise turn in degrees about the centre of `bounds`
+        /// (`a:xfrm/@rot`); 0 is upright.
+        #[serde(default, skip_serializing_if = "is_upright")]
+        rotation_deg: f64,
     },
     /// Native chart referencing a chart asset.
     Chart {
@@ -921,6 +929,10 @@ pub struct DeckTextBox {
     /// text is an equation: a picture of the equation as typst drew it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Box<DeckItem>>,
+    /// Clockwise turn in degrees about the centre of `bounds`
+    /// (`a:xfrm/@rot`); 0 is upright.
+    #[serde(default, skip_serializing_if = "is_upright")]
+    pub rotation_deg: f64,
 }
 
 const fn default_true() -> bool {
@@ -935,6 +947,11 @@ const fn is_true(value: &bool) -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_upright(degrees: &f64) -> bool {
+    *degrees == 0.0
 }
 
 impl DeckTextBox {
@@ -959,6 +976,7 @@ impl DeckTextBox {
             autofit,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         }
     }
 }

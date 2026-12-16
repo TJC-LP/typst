@@ -160,11 +160,12 @@ pub fn lower_textbox(
 
     // Build shape properties with transform and geometry
     let sp_pr = p::sp_pr()
-        .with_child(a::xfrm(
+        .with_child(a::xfrm_rotated(
             pt_to_emu(tb.frame.x_pt),
             pt_to_emu(tb.frame.y_pt),
             pt_to_emu(tb.frame.w_pt),
             pt_to_emu(tb.frame.h_pt),
+            tb.rotation_deg,
         ))
         .with_child(a::prst_geom("rect"));
 
@@ -364,11 +365,12 @@ pub fn lower_picture(
 
     // Build shape properties with transform and preset geometry (required for PowerPoint)
     let sp_pr = p::sp_pr()
-        .with_child(a::xfrm(
+        .with_child(a::xfrm_rotated(
             pt_to_emu(pic.frame.x_pt),
             pt_to_emu(pic.frame.y_pt),
             pt_to_emu(pic.frame.w_pt),
             pt_to_emu(pic.frame.h_pt),
+            pic.rotation_deg,
         ))
         .with_child(a::prst_geom("rect"));
 
@@ -1095,11 +1097,12 @@ pub fn lower_shape(
 
     // A line flipped both ways runs from the frame's bottom-right corner
     // to its top-left, and its dashes start there.
-    let xfrm = a::xfrm(
+    let xfrm = a::xfrm_rotated(
         pt_to_emu(shape.frame.x_pt),
         pt_to_emu(shape.frame.y_pt),
         pt_to_emu(shape.frame.w_pt),
         pt_to_emu(shape.frame.h_pt),
+        shape.rotation_deg,
     );
     let xfrm = if shape.reversed {
         xfrm.with_attr("flipH", "1").with_attr("flipV", "1")
@@ -1819,6 +1822,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1858,6 +1862,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1892,6 +1897,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2064,6 +2070,7 @@ mod tests {
             autofit: true,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let body_levels = [BodyLevelStyle {
             font: Some("Georgia".to_string()),
@@ -2131,6 +2138,7 @@ mod tests {
             autofit: true,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let explicit = TextBox {
             autostyle: false,
@@ -2198,6 +2206,7 @@ mod tests {
             autofit: true,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let body_levels = [BodyLevelStyle {
             font: Some("Georgia".to_string()),
@@ -2263,6 +2272,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let body_levels = [BodyLevelStyle {
             bullet_char: Some('•'),
@@ -2313,6 +2323,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let style_ctx = PlaceholderTextStyleContext {
             template_style: None,
@@ -2349,6 +2360,7 @@ mod tests {
             natural_w_pt: None,
             natural_h_pt: None,
             alt: Some("Test image".to_string()),
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2785,6 +2797,7 @@ mod tests {
             reversed: false,
             paragraphs: None,
             text_style: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2817,6 +2830,7 @@ mod tests {
                 reversed: false,
                 paragraphs: None,
                 text_style: None,
+                rotation_deg: 0.0,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2861,6 +2875,7 @@ mod tests {
             reversed: false,
             paragraphs: None,
             text_style: None,
+            rotation_deg: 0.0,
         };
         let mut ids = ShapeIdAllocator::new();
         let mut rels = RelationshipManager::new();
@@ -2909,6 +2924,7 @@ mod tests {
                 reversed,
                 paragraphs: None,
                 text_style: None,
+                rotation_deg: 0.0,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2961,6 +2977,7 @@ mod tests {
                 reversed: false,
                 paragraphs: None,
                 text_style: None,
+                rotation_deg: 0.0,
             };
 
             let mut ids = ShapeIdAllocator::new();
@@ -3226,6 +3243,54 @@ mod tests {
     }
 
     #[test]
+    fn lowered_items_keep_their_turn() {
+        let frame = Frame { x_pt: 10.0, y_pt: 20.0, w_pt: 100.0, h_pt: 50.0 };
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let shape = Shape {
+            frame,
+            kind: ShapeKind::Rect,
+            stroke: None,
+            fill: None,
+            corner_radius_pt: None,
+            reversed: true,
+            paragraphs: None,
+            text_style: None,
+            rotation_deg: 30.0,
+        };
+        let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+        assert!(
+            xml.contains(r#"<a:xfrm rot="1800000" flipH="1" flipV="1"><a:off x="127000" y="254000"/>"#),
+            "{xml}"
+        );
+        let pic = Picture {
+            frame,
+            media_id: 0,
+            fit: ImageFit::Stretch,
+            natural_w_pt: None,
+            natural_h_pt: None,
+            alt: None,
+            // Counterclockwise is the rest of a clockwise turn.
+            rotation_deg: -90.0,
+        };
+        let xml = serialize_fragment(&lower_picture(&pic, &mut ids, &mut rels, "x.png"));
+        assert!(xml.contains(r#"<a:xfrm rot="16200000">"#), "{xml}");
+        let tb = TextBox {
+            frame,
+            rotation_deg: 360.0 + 12.5,
+            ..TextBox::default()
+        };
+        let xml = serialize_fragment(&lower_textbox(&tb, &mut ids, &mut rels, None));
+        assert!(xml.contains(r#"<a:xfrm rot="750000">"#), "{xml}");
+        // Upright, or a full turn, writes none.
+        for upright in [0.0, 360.0, -720.0] {
+            let tb = TextBox { frame, rotation_deg: upright, ..TextBox::default() };
+            let xml = serialize_fragment(&lower_textbox(&tb, &mut ids, &mut rels, None));
+            assert!(xml.contains("<a:xfrm><a:off"), "{xml}");
+        }
+    }
+
+    #[test]
     fn test_lower_picture_contain_mode() {
         let pic = Picture {
             frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 160.0, h_pt: 90.0 },
@@ -3234,6 +3299,7 @@ mod tests {
             natural_w_pt: Some(100.0), // square image
             natural_h_pt: Some(100.0),
             alt: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -3256,6 +3322,7 @@ mod tests {
             natural_w_pt: Some(100.0), // square
             natural_h_pt: Some(100.0),
             alt: None,
+            rotation_deg: 0.0,
         };
         let ph_frame = Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 160.0, h_pt: 90.0 };
 

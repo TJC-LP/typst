@@ -161,6 +161,7 @@ fn stage_contracts_roundtrip_through_json_fixtures() {
                     autofit: false,
                     insets: None,
                     fallback: None,
+                    rotation_deg: 0.0,
                 }),
                 DeckItem::Picture {
                     asset: AssetHandle::from("image-1"),
@@ -170,6 +171,7 @@ fn stage_contracts_roundtrip_through_json_fixtures() {
                     ),
                     fit: crate::model::ImageFit::Stretch,
                     embedded: None,
+                    rotation_deg: 0.0,
                 },
                 DeckItem::Table {
                     bounds: Rect::from_origin_size(
