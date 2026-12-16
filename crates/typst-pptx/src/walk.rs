@@ -3931,8 +3931,8 @@ fn gap_start(edges: &[f64], from: f64, to: f64) -> Option<f64> {
 /// The size of a table's `n`th gutter, in pt, where its sizing fixes one:
 /// none, `auto` (a gutter holds nothing to size it by) or a length (an em
 /// at the text's `size`); the last of its tracks repeats, as typst repeats
-/// it. `None` for a size relative to the
-/// room the table has, or a fraction of what is left of it.
+/// it. `None` for a size relative to the room the table has, or a fraction
+/// of what is left of it.
 fn fixed_gutter(gutter: Option<&TrackSizings>, n: usize, size: f64) -> Option<f64> {
     let Some(tracks) = gutter.map(|g| &g.0) else {
         return Some(0.0);
