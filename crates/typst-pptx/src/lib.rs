@@ -1717,6 +1717,40 @@ mod tests {
     }
 
     #[test]
+    fn a_centred_cell_with_a_picture_keeps_its_caption_below_it() {
+        // In the middle of the cell, the caption would go under the
+        // picture: it stays where typst put it, from the cell's top.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), stroke: 1pt, \
+             table.cell(align: horizon + center)[#image(\"pic.png\", height: 40pt) Caption], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let deck = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(deck.report.slides[0].tables, 1);
+        let slide = part(&deck.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert!(slide.contains("<p:pic>"), "{slide}");
+        let table = &tables(&slide)[0];
+        let props = cell_properties(table, "<a:tc>");
+        let props = props.split('>').next().unwrap();
+        assert!(!props.contains("anchor"), "{props}");
+        let top = props.split("marT=\"").nth(1).unwrap().split('"').next().unwrap();
+        let top = top.parse::<f64>().unwrap() / 12700.0;
+        // Below the 40pt picture, in a cell about 150pt tall.
+        assert!(top > 45.0 && top < 100.0, "{props}");
+        // A centred cell with only text is still centred.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), table.cell(align: horizon)[Caption], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let bytes = pptx(&document, &PptxOptions::default()).unwrap().bytes;
+        let slide = part(&bytes, "ppt/slides/slide1.xml").unwrap();
+        let props = cell_properties(&tables(&slide)[0], "<a:tc>");
+        assert!(props.split('>').next().unwrap().contains("anchor=\"ctr\""), "{props}");
+    }
+
+    #[test]
     fn cells_span_the_gaps_between_their_columns_and_rows() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\

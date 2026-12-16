@@ -3440,6 +3440,11 @@ impl Walker {
         };
         let in_cell: Vec<&Graphic> = graphics.iter().filter(|g| mine(g, true)).collect();
         let overlaid = !in_cell.is_empty();
+        // The cells that draw something over the table.
+        let drawing: BTreeSet<usize> = in_cell
+            .iter()
+            .filter_map(|g| in_table.get(&g.order()).and_then(|&(_, c)| c))
+            .collect();
         let in_cell = in_cell.into_iter().any(beside_text);
         // The strokes along each cell's edges.
         let lines: Vec<(Rect, &Outline)> = graphics
@@ -3527,7 +3532,7 @@ impl Walker {
         let mut cells = vec![];
         let mut contents = vec![];
         let mut fill_issues = vec![];
-        for (cell, rect) in found.cells.iter().zip(&grid.rects) {
+        for (c, (cell, rect)) in found.cells.iter().zip(&grid.rects).enumerate() {
             let size = cell.text_size.unwrap_or(11.0);
             let side = |v: &Option<Rel<Length>>, of: f64| {
                 v.as_ref().map_or(0.0, |r| {
@@ -3563,8 +3568,11 @@ impl Walker {
                     Some(HAlignment::Right | HAlignment::End) => Some(ParaAlign::Right),
                     _ => None,
                 },
+                // A cell that draws a picture or a shape above or below its
+                // text keeps its text where typst put it, from the top: in
+                // the middle of the cell, it would go under the picture.
                 v_align: match cell.align.1 {
-                    Some(VAlignment::Horizon) => VAlign::Middle,
+                    Some(VAlignment::Horizon) if !drawing.contains(&c) => VAlign::Middle,
                     Some(VAlignment::Bottom) => VAlign::Bottom,
                     _ => VAlign::Top,
                 },
