@@ -2337,7 +2337,10 @@ fn text_box(
 /// The text box for paragraphs typst turned: laid out upright where the
 /// walk put them, then turned into place about the box's centre. Its
 /// lines stay as typst set them, past the slide's edges too: what a box
-/// beside it upright would be in its way is not, turned.
+/// beside it upright would be in its way is not, turned. Its frame hugs
+/// its lines, with no insets: turned, an inset reaches sideways past
+/// where typst set the text, over what typst set beside it (a table
+/// beside a label turned up its side).
 fn turned_text_box(
     group: &[Prepared],
     turn: Turn,
@@ -2346,6 +2349,24 @@ fn turned_text_box(
 ) -> DeckTextBox {
     const ANYWHERE: Size = Size { w_pt: 1e6, h_pt: 1e6 };
     let mut text_box = text_box(group, slide, ANYWHERE, &[], issues);
+    let insets = text_box.insets.unwrap_or(crate::model::CellMargins {
+        left_pt: INSET_X,
+        top_pt: INSET_Y,
+        right_pt: INSET_X,
+        bottom_pt: INSET_Y,
+    });
+    let frame = text_box.bounds;
+    text_box.bounds = crate::model::Rect::from_origin_size(
+        Point {
+            x_pt: frame.origin.x_pt + insets.left_pt,
+            y_pt: frame.origin.y_pt + insets.top_pt,
+        },
+        Size {
+            w_pt: frame.size.w_pt - insets.left_pt - insets.right_pt,
+            h_pt: frame.size.h_pt - insets.top_pt - insets.bottom_pt,
+        },
+    );
+    text_box.insets = Some(crate::model::CellMargins::default());
     let bounds = text_box.bounds;
     let placed = turn.place(Rect::new(
         bounds.origin.x_pt,

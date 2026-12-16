@@ -243,6 +243,30 @@ fn test_pptx_text_over_table_exits_two() {
 }
 
 #[test]
+fn test_pptx_turned_label_beside_table_verifies() {
+    // A label turned up the side of a table: turned in the deck, beside
+    // the table, not over it.
+    let project = Project::new();
+    let deck = project.write(
+        "deck.typ",
+        "#set page(width: 960pt, height: 540pt, margin: 40pt)\n\
+         #set text(size: 16pt)\n\
+         #grid(columns: 2, gutter: 6pt, align: horizon,\n\
+         rotate(-90deg, reflow: true)[Region totals for the year],\n\
+         table(columns: (120pt, 120pt), [North], [120], [South], [180],\n\
+         [East], [90], [West], [70], [Mid], [10], [Sum], [470]))\n",
+    );
+    let run = typst(&["pptx", "export"])
+        .arg(&deck)
+        .arg("--verify")
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stderr.contains("ERROR [occlusion]"), "{stderr}");
+}
+
+#[test]
 fn test_pptx_strict_warnings_exit_three() {
     let project = Project::new();
     let deck = project.write("deck.typ", WARN);
