@@ -1,5 +1,6 @@
 // Equations as PowerPoint math, polished: operators beside units and at
-// an equation's start keep typst's spaces, a sign after one too; a fraction of fractions at the
+// an equation's start keep typst's spaces, a sign after one too, in a
+// display fraction's parts as well; a fraction of fractions at the
 // start of a line keeps the text's size; an equation in a link and a link
 // in an equation keep their link (a clear shape over the math goes
 // there), a fraction that jumps to another slide stays stacked, and one
@@ -21,6 +22,8 @@ Loss: $"profit" = -3$, $"net" = -"cost" + "gain"$, $"total" = sum x$.
 $ "posterior odds" = "likelihood ratio" times "prior odds" $
 
 $ a &= b + "c" \ &= d $
+
+$ "cost" = ("price" times "qty") / "units" $
 
 #pagebreak()
 
