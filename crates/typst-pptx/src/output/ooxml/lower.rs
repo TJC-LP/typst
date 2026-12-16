@@ -427,10 +427,7 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     if row_font > 0.0 {
         return Some(row_font);
     }
-    // A row of gaps between rows is as thin as its marks let it be.
-    if row.iter().any(|cell| cell.gap)
-        && row.iter().all(|cell| cell.gap || cell.h_merge || cell.v_merge)
-    {
+    if gap_row(row) {
         return Some(GAP_FONT_PT);
     }
     let table_font = tbl
@@ -441,10 +438,21 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     (table_font > 0.0).then_some(table_font)
 }
 
+/// Whether a row is a gap typst left between rows: its cells are gaps, or
+/// parts of cells spanning it. It is as thin as its marks let it be, so
+/// every mark in it, a spanning cell's included, is [`GAP_FONT_PT`].
+fn gap_row(row: &[TableCell]) -> bool {
+    row.iter().any(|cell| cell.gap)
+        && row.iter().all(|cell| cell.gap || cell.h_merge || cell.v_merge)
+}
+
 /// Font-height budget for this row. A vertically merged cell's line box
 /// belongs to the whole span, so distribute its budget across the covered
 /// rows. Continuations must not each gain an ordinary empty row's font floor.
 fn row_max_font_pt(tbl: &Table, row_idx: usize, row: &[TableCell]) -> f64 {
+    if gap_row(row) {
+        return GAP_FONT_PT;
+    }
     let fallback =
         row_phantom_font_pt(tbl, row).unwrap_or_else(|| row_declared_font_pt(row));
     row.iter()
@@ -2765,6 +2773,33 @@ mod tests {
         assert!(xml.contains("<a:tr h=\"76200\">"), "the gap row keeps 6pt:\n{xml}");
         // The frame: two 30pt rows and the 6pt gap.
         assert_eq!(estimate_table_frame_height(&tbl), pt_to_emu(66.0));
+
+        // A cell spanning the gap row writes its mark there at 1 pt too: a
+        // mark sized from the cell's own text would make the row taller.
+        let covered = TableCell {
+            paragraphs: vec![Paragraph::default()],
+            v_merge: true,
+            margins: Some(crate::model::CellMargins::default()),
+            ..Default::default()
+        };
+        let mut tall = sized_cell("A", 20.0);
+        tall.row_span = 3;
+        let mut tbl = table_with_grid(vec![
+            vec![tall, gap.clone(), sized_cell("B", 20.0)],
+            vec![covered.clone(), gap.clone(), gap.clone()],
+            vec![covered, gap.clone(), sized_cell("D", 20.0)],
+        ]);
+        tbl.col_widths_pt = vec![50.0, 2.0, 50.0];
+        tbl.row_heights_pt = vec![30.0, 2.0, 30.0];
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        let rows: Vec<&str> = xml.split("<a:tr ").skip(1).collect();
+        assert!(rows[1].starts_with("h=\"25400\">"), "the gap row keeps 2pt:\n{xml}");
+        assert_eq!(rows[1].matches("<a:endParaRPr").count(), 3, "{xml}");
+        assert_eq!(
+            rows[1].matches("<a:endParaRPr lang=\"en-US\" sz=\"100\"").count(),
+            3,
+            "{xml}"
+        );
     }
 
     #[test]
