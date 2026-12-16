@@ -1,7 +1,8 @@
 // A table of contents and references that jump to their slides: an agenda
 // slide whose outline entries jump to each section's slide, references to
 // a section and to a figure on other slides, and a reference to a figure
-// on the slide it is on, which doesn't jump.
+// on the slide it is on, which doesn't jump. The last heading's equation
+// stays math in the agenda, without the jump the text around it keeps.
 #set page(width: 960pt, height: 540pt, margin: 48pt)
 #set text(size: 24pt)
 #set heading(numbering: "1.")
@@ -29,6 +30,6 @@ The market grew while costs held steady. The numbers are in
 
 #pagebreak()
 
-= Next steps <next>
+= Next steps for $n + 1$ <next>
 
 Ship the release, then review @results again.

@@ -259,6 +259,19 @@ fn outline_entries_and_references_jump_to_slides() {
     assert_eq!(figure.len(), 1, "{slide}");
     assert!(!figure[0].contains("<a:hlinkClick"), "{}", figure[0]);
     assert!(!deck.slide_rels(3).contains(r#"Target="slide3.xml""#));
+    // The heading's equation is math in the agenda too, without the jump.
+    let agenda = deck.slide(1);
+    let math = elements(&agenda, "m:oMath");
+    assert_eq!(math.len(), 1, "{agenda}");
+    assert!(!math[0].contains("<a:hlinkClick"), "{}", math[0]);
+    assert!(
+        deck.report
+            .issues
+            .iter()
+            .all(|i| i.kind != typst_pptx::IssueKind::Math),
+        "{:?}",
+        deck.report.issues
+    );
 }
 
 /// A long paragraph stays one paragraph in a box as wide as typst set it,
