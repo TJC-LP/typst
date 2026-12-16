@@ -486,7 +486,7 @@ fn item_from_model(
                 .map(Box::new);
             Ok(Item::TextBox(text_box))
         }
-        DeckItem::Picture { asset, bounds, fit, rotation_deg, .. } => {
+        DeckItem::Picture { asset, bounds, fit, rotation_deg, alt, .. } => {
             let media_id =
                 payloads.media_ids.get(asset.as_str()).copied().with_context(|| {
                     format!(
@@ -500,7 +500,7 @@ fn item_from_model(
                 fit: *fit,
                 natural_w_pt: None,
                 natural_h_pt: None,
-                alt: None,
+                alt: alt.clone(),
                 rotation_deg: *rotation_deg,
             }))
         }

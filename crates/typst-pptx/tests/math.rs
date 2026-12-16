@@ -964,6 +964,9 @@ fn an_equation_typst_breaks_across_pages_shows_each_page_s_rows() {
         assert!(!text.contains('𝑎') && !text.contains('𝑘'), "{n}: {text}");
     }
     assert!(texts(&deck.slide(deck.slide_count())).contains("After."));
+    // Each picture says what it shows, row by row.
+    let pic = &elements(&deck.slide(1), "p:pic")[0];
+    assert!(pic.contains(r#"descr="𝑎=𝑏 𝑐=𝑑"#), "{pic}");
     let issues = math_issues(&deck);
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].contains("breaks across"), "{issues:?}");

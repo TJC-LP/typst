@@ -427,13 +427,20 @@ pub fn document_text(document: &PagedDocument) -> String {
 }
 
 /// Checks every word typst drew is in the deck's text: what the deck
-/// writes as text loses none of it. Whitespace is ignored, since the deck
-/// may break lines or join runs differently.
+/// writes as text, or as the description of a picture of what typst drew
+/// (an equation typst breaks across pages), loses none of it. Whitespace
+/// is ignored, since the deck may break lines or join runs differently.
 pub fn assert_text_kept(document: &PagedDocument, deck: &Deck, context: &str) {
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let have = squash(&deck.all_text());
-    // List markers typst drew as text are the deck's bullets and numbers.
     let parts = (1..=deck.slide_count()).map(|n| deck.slide(n)).collect::<String>();
+    let described: String = parts
+        .split(" descr=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(unescape)
+        .collect();
+    let have = squash(&(deck.all_text() + &described));
+    // List markers typst drew as text are the deck's bullets and numbers.
     let bullets: Vec<String> = parts
         .split("<a:buChar char=\"")
         .skip(1)

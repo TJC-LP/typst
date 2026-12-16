@@ -424,11 +424,14 @@ impl Assets {
                     link: None,
                 }
             }
-            Graphic::Picture { rect, ext, bytes, rotation, .. } => {
+            Graphic::Picture { rect, ext, bytes, rotation, alt, .. } => {
                 report.pictures += 1;
                 let mut picture = self.image(ext, bytes, rect);
-                if let DeckItem::Picture { rotation_deg, .. } = &mut picture {
+                if let DeckItem::Picture { rotation_deg, alt: description, .. } =
+                    &mut picture
+                {
                     *rotation_deg = rotation;
+                    *description = alt;
                 }
                 picture
             }
@@ -459,6 +462,7 @@ impl Assets {
             bounds: model_rect(rect),
             fit: ImageFit::Stretch,
             embedded: None,
+            alt: None,
             rotation_deg: 0.0,
         }
     }

@@ -372,6 +372,8 @@ pub(crate) enum Graphic {
         placeholder: Option<String>,
         /// As a shape's.
         rotation: f64,
+        /// What it shows, as text, for a reader that can't see it.
+        alt: Option<String>,
     },
 }
 
@@ -1825,6 +1827,7 @@ impl Walker {
             }
             Err(why) => {
                 // A display equation OMML can't hold: a picture of it.
+                let alt = drawn_text(&items);
                 let Some(png) = self.render_equation(rect, items) else {
                     self.runs.extend(glyphs.into_iter().chain(rest));
                     self.replay(shapes);
@@ -1841,6 +1844,7 @@ impl Walker {
                         bytes: png,
                         placeholder,
                         rotation: 0.0,
+                        alt: Some(alt),
                     });
                     read.issues.push(Issue::new(
                         page,
@@ -2016,6 +2020,7 @@ impl Walker {
         }
         let mut drawn = BTreeSet::new();
         for (&page, (orders, rect, items)) in &parts {
+            let alt = drawn_text(items);
             let Some(png) = self.render_equation(*rect, items.clone()) else {
                 // Its glyphs stay text on that page.
                 continue;
@@ -2032,6 +2037,7 @@ impl Walker {
                     bytes: png,
                     placeholder,
                     rotation: 0.0,
+                    alt: Some(alt),
                 });
             }
         }
@@ -2127,6 +2133,7 @@ impl Walker {
             bytes: std::mem::take(&mut found.bytes),
             placeholder: found.placeholder.take(),
             rotation: 0.0,
+            alt: None,
         });
         match (picture, self.pages.get_mut(&page)) {
             (Some(picture), Some(read)) => read.graphics.push(picture),
@@ -2896,6 +2903,7 @@ impl Walker {
                         bytes,
                         placeholder,
                         rotation,
+                        alt: None,
                     });
                 }
             }
@@ -2983,6 +2991,7 @@ impl Walker {
                         bytes: png,
                         placeholder,
                         rotation,
+                        alt: None,
                     });
                 }
             }
@@ -3991,6 +4000,23 @@ fn drawn_otherwise(
          the equation's"
             .to_string()
     })
+}
+
+/// The text in `items`, in the order typst drew it, for a picture of them:
+/// each row (text on a baseline a line or more from the last) apart.
+fn drawn_text(items: &[Drawn]) -> String {
+    let mut out = String::new();
+    let mut last: Option<f64> = None;
+    for (item, pos, ts) in items {
+        let FrameItem::Text(text) = item else { continue };
+        let y = pos.transform(*ts).y.to_pt();
+        if last.is_some_and(|last| (y - last).abs() > 0.9 * text.size.to_pt()) {
+            out.push(' ');
+        }
+        out.push_str(&text.text);
+        last = Some(y);
+    }
+    out
 }
 
 /// A numbered display equation's number, among the text it draws (each
