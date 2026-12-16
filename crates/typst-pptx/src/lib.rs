@@ -2646,7 +2646,7 @@ mod tests {
 
     /// The package errors `pptx verify` finds in `deck`.
     fn package_errors(document: &PagedDocument, deck: &[u8]) -> Vec<String> {
-        crate::verify::verify_pptx_bytes(document, deck)
+        crate::verify::verify_pptx_bytes(document, deck, None)
             .unwrap()
             .assets
             .errors

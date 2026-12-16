@@ -188,6 +188,23 @@ fn test_compile_pptx_pages() {
     assert!(parts.contains("ppt/notesSlides/notesSlide1.xml"));
     assert!(!parts.contains("ppt/notesSlides/notesSlide2.xml"));
 
+    // The deck has the text of those pages, and not the others' (the
+    // outline's and page 3's).
+    let run = typst(&["pptx", "verify", "--pages", "2,4-5"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("across 3 page(s) / 3 slide(s)"), "{stderr}");
+    let run = typst(&["pptx", "verify"]).arg(&source).arg(&deck).output().unwrap();
+    assert_exit(&run, 2);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("found across 5 page(s) / 3 slide(s)"), "{stderr}");
+    assert!(stderr.contains("\"pagethree\" claimed \u{d7}2"), "{stderr}");
+    assert!(stderr.contains("\"contents\" claimed \u{d7}1"), "{stderr}");
+
     // The outline's entries for pages left out are left off, with a
     // warning.
     let run = typst(&["compile", "--pages", "1,3"])
@@ -224,6 +241,48 @@ fn test_compile_pptx_pages() {
         "{stderr}"
     );
     assert!(!project.path("none.pptx").exists());
+}
+
+#[test]
+fn test_pptx_export_pages() {
+    let project = Project::new();
+    let source = project.write("deck.typ", FIVE_PAGES);
+    let deck = project.path("deck.pptx");
+
+    // The deck lost nothing of the pages it has.
+    let run = typst(&["pptx", "export", "--pages", "4-"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let parts = String::from_utf8_lossy(&std::fs::read(&deck).unwrap()).into_owned();
+    assert!(parts.contains("ppt/slides/slide2.xml"));
+    assert!(!parts.contains("ppt/slides/slide3.xml"));
+
+    // --verify checks those pages.
+    let report = project.path("deck.json");
+    let run = typst(&["pptx", "export", "--pages", "2,5", "--verify", "--report"])
+        .arg(&report)
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("across 2 page(s) / 2 slide(s)"), "{stderr}");
+    assert!(stderr.contains("verify: 0 error(s)"), "{stderr}");
+    let json = read_json(&report);
+    assert_eq!(json["text_runs"]["pages"], 2);
+    assert_eq!(json["text_runs"]["slides"], 2);
+
+    let run = typst(&["pptx", "export", "--pages", "0"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_exit(&run, 1);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("page numbers start at one"), "{stderr}");
 }
 
 #[test]
