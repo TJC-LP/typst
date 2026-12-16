@@ -392,6 +392,9 @@ const fn is_phantom_run(run: &TextRun) -> bool {
     !run.is_line_break && run.text.is_empty()
 }
 
+/// The size of a gap cell's paragraph mark: the smallest OOXML allows.
+const GAP_FONT_PT: f64 = 1.0;
+
 /// Largest font among runs that actually render content in `row` (0 when
 /// the row has none).
 fn row_content_font_pt(row: &[TableCell]) -> f64 {
@@ -423,6 +426,12 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     let row_font = row_content_font_pt(row);
     if row_font > 0.0 {
         return Some(row_font);
+    }
+    // A row of gaps between rows is as thin as its marks let it be.
+    if row.iter().any(|cell| cell.gap)
+        && row.iter().all(|cell| cell.gap || cell.h_merge || cell.v_merge)
+    {
+        return Some(GAP_FONT_PT);
     }
     let table_font = tbl
         .grid
@@ -611,7 +620,8 @@ pub fn lower_table(
             row_phantom_font_pt(tbl, row).map(|_| row_max_font_pt(tbl, row_idx, row));
         let mut tr = a::tr(pt_to_emu(emitted_row_height_pt(tbl, row_idx, row)));
         for cell in row {
-            tr = tr.with_child(lower_table_cell(cell, rels, phantom_font_pt));
+            let font = if cell.gap { Some(GAP_FONT_PT) } else { phantom_font_pt };
+            tr = tr.with_child(lower_table_cell(cell, rels, font));
         }
         tr = tr.with_child(a::tr_row_id_ext(10000 + row_idx as u32));
         tbl_elem = tbl_elem.with_child(tr);
@@ -852,7 +862,8 @@ pub fn lower_table_for_placeholder_with_type(
             row_phantom_font_pt(tbl, row).map(|_| row_max_font_pt(tbl, row_idx, row));
         let mut tr = a::tr(pt_to_emu(emitted_row_height_pt(tbl, row_idx, row)));
         for cell in row {
-            tr = tr.with_child(lower_table_cell(cell, rels, phantom_font_pt));
+            let font = if cell.gap { Some(GAP_FONT_PT) } else { phantom_font_pt };
+            tr = tr.with_child(lower_table_cell(cell, rels, font));
         }
         tr = tr.with_child(a::tr_row_id_ext(10000 + row_idx as u32));
         tbl_elem = tbl_elem.with_child(tr);
@@ -2728,6 +2739,32 @@ mod tests {
             xml.contains("<a:endParaRPr lang=\"en-US\" sz=\"900\" dirty=\"0\"/>"),
             "spacer-row mark sized to the table content font:\n{xml}"
         );
+    }
+
+    #[test]
+    fn a_row_of_gaps_is_as_thin_as_typst_drew_it() {
+        // Gaps take no font from the table's text: their marks are 1 pt,
+        // in a row of gaps and in a gap column beside text alike.
+        let gap = TableCell {
+            paragraphs: vec![Paragraph::default()],
+            gap: true,
+            margins: Some(crate::model::CellMargins::default()),
+            ..Default::default()
+        };
+        let mut tbl = table_with_grid(vec![
+            vec![sized_cell("A", 18.0), gap.clone(), sized_cell("B", 18.0)],
+            vec![gap.clone(), gap.clone(), gap.clone()],
+            vec![sized_cell("C", 18.0), gap.clone(), sized_cell("D", 18.0)],
+        ]);
+        tbl.col_widths_pt = vec![50.0, 6.0, 50.0];
+        tbl.row_heights_pt = vec![30.0, 6.0, 30.0];
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        assert_eq!(xml.matches("<a:endParaRPr lang=\"en-US\" sz=\"100\"").count(), 5);
+        assert!(xml.contains("<a:tr h=\"76200\">"), "the gap row keeps 6pt:\n{xml}");
+        // The frame: two 30pt rows and the 6pt gap.
+        assert_eq!(estimate_table_frame_height(&tbl), pt_to_emu(66.0));
     }
 
     #[test]
