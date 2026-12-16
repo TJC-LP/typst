@@ -1543,8 +1543,7 @@ impl Walker {
     fn in_equation(&self) -> Option<usize> {
         let e = self.tags.iter().rev().find_map(|t| t.equation)?;
         let found = &self.equations[e];
-        ((found.omml.is_ok() || found.block) && (found.page == self.page || found.block))
-            .then_some(e)
+        (found.block || (found.omml.is_ok() && found.page == self.page)).then_some(e)
     }
 
     /// Whether equation `e` started on another page than this one: what it
