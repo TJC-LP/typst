@@ -2009,12 +2009,18 @@ impl Walker {
         for (order, rect, _, drawn) in std::mem::take(&mut found.texts) {
             add(first, Some(order), rect, drawn);
         }
-        for (rect, _, drawn) in std::mem::take(&mut found.shapes) {
+        // Each page's lines, to draw as shapes if its picture fails.
+        let mut lines: BTreeMap<usize, Vec<(Rect, bool, Drawn)>> = BTreeMap::new();
+        for (rect, detached, drawn) in std::mem::take(&mut found.shapes) {
+            lines.entry(first).or_default().push((rect, detached, drawn.clone()));
             add(first, None, rect, drawn);
         }
         for (page, items) in std::mem::take(&mut found.later) {
             for (order, rect, drawn) in items {
                 let text = matches!(drawn.0, FrameItem::Text(_));
+                if !text {
+                    lines.entry(page).or_default().push((rect, false, drawn.clone()));
+                }
                 add(page, text.then_some(order), rect, drawn);
             }
         }
@@ -2022,7 +2028,10 @@ impl Walker {
         for (&page, (orders, rect, items)) in &parts {
             let alt = drawn_text(items);
             let Some(png) = self.render_equation(*rect, items.clone()) else {
-                // Its glyphs stay text on that page.
+                // Its glyphs stay text on that page, its lines shapes there.
+                let at = std::mem::replace(&mut self.page, page);
+                self.replay(lines.remove(&page).unwrap_or_default());
+                self.page = at;
                 continue;
             };
             drawn.extend(orders.iter().copied());
