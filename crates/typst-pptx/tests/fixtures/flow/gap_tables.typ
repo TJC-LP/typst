@@ -4,7 +4,7 @@
 // them. The last table breaks across two pages, its header repeated on
 // the second, and spans cells across its gaps. The last slide's table has
 // pictures and a shape in its cells, laid over the table where typst drew
-// them.
+// them, a caption below one of them in a centred cell.
 #set page(width: 960pt, height: 540pt, margin: 48pt)
 #set text(size: 20pt)
 
@@ -72,5 +72,6 @@
   align: horizon,
   image("/assets/image1.png", height: 60pt), [A picture on its own in a cell],
   [The cell below has a shape], rect(width: 80pt, height: 40pt, radius: 4pt, fill: rgb("#4472c4")),
-  image("/assets/image2.png", height: 60pt), [Another picture],
+  table.cell(align: horizon + center)[#image("/assets/image2.png", height: 50pt) A caption below],
+  [In a centred cell, a picture and its caption \ stay apart in a row \ made taller \ by this text \ on five lines],
 )
