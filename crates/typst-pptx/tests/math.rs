@@ -1083,6 +1083,40 @@ fn operators_beside_text_or_at_a_start_keep_typst_s_spaces() {
     assert_eq!(equals, [&("=".to_string(), false), &("=".to_string(), false)], "{math}");
     assert!(runs.contains(&("\u{205F}+\u{205F}".to_string(), true)), "{math}");
 
+    // Before a sign, a large operator or `±`, typst spaces the operator
+    // on its right too. A sign after an operator set as normal text is
+    // normal text, without spaces.
+    for (body, op, sign) in [
+        ("$\"profit\" = -3$", "\u{2005}=\u{2005}", "−"),
+        ("$18 \"g\" = -x$", "\u{2005}=\u{2005}", "−"),
+        ("$\"a\" times -\"b\"$", "\u{205F}×\u{205F}", "−"),
+        ("$\"a\" = plus.minus 1$", "\u{2005}=\u{2005}", "±"),
+        ("$= -3$", "=\u{2005}", "−"),
+    ] {
+        let math = equation(&self::deck(body));
+        let runs = math_runs(&math);
+        let at = runs.iter().position(|(t, _)| t == op);
+        let at = at.unwrap_or_else(|| panic!("{body}: {runs:?}"));
+        assert_eq!(runs[at + 1], (sign.to_string(), true), "{body}: {runs:?}");
+    }
+    let deck = self::deck("$\"profit\" = -3$");
+    let slide = deck.slide(1);
+    assert!(texts(&slide).contains("profit = −3"), "{slide}");
+    let runs = math_runs(&equation(&self::deck("$\"a\" = sum x$")));
+    assert!(runs.contains(&("\u{2005}=\u{2005}".to_string(), true)), "{runs:?}");
+    let math = equation(&self::deck("$ \"net\" &= -\"cost\" + \"gain\" $"));
+    let runs = math_runs(&math);
+    assert!(runs.contains(&("\u{2005}=\u{2005}".to_string(), true)), "{math}");
+    assert!(runs.contains(&("\u{205F}+\u{205F}".to_string(), true)), "{math}");
+    // Not beside punctuation, nor between relations or before a closing
+    // delimiter.
+    let runs = math_runs(&equation(&self::deck("$\"a\" =, b$")));
+    assert!(runs.contains(&("\u{2005}=".to_string(), true)), "{runs:?}");
+    let runs = math_runs(&equation(&self::deck("$\"a\" = < b$")));
+    assert!(runs.contains(&("\u{2005}=".to_string(), true)), "{runs:?}");
+    let runs = math_runs(&equation(&self::deck("$(\"a\" +)$")));
+    assert!(runs.contains(&("\u{205F}+".to_string(), true)), "{runs:?}");
+
     // Between operands, and a sign: `PowerPoint` spaces them as typst
     // does, so they stay math.
     for body in ["$3 times 4 = 12$", "$-x + y$", "$a <= b$", "$f(x) = -1$"] {

@@ -150,7 +150,8 @@ enum Node {
     /// An operator set as normal text, with the spaces typst puts on its
     /// `left` and `right` (thick ones around a relation, else medium), where
     /// `PowerPoint` may set it tighter: beside quoted text, or a relation at
-    /// the start of a row (see [`spaced_operators`]).
+    /// the start of a row, and a sign after such an operator (see
+    /// [`spaced_operators`]).
     Op { text: String, left: bool, right: bool, thick: bool },
     /// A space in the source, until the row settles whether it shows.
     Space,
@@ -809,24 +810,6 @@ fn operator_class(node: &Node) -> Option<MathClass> {
 /// the equation's own size only: typst doesn't space operators in scripts
 /// or in a fraction's parts in a line.
 fn spaced_operators(nodes: Vec<Node>) -> Vec<Node> {
-    // Whether a node is one an operator spaces itself from: an operand,
-    // not an operator, punctuation or a delimiter it touches.
-    let operand = |node: Option<&Node>, opening: bool| match node {
-        None | Some(Node::Op { .. }) => false,
-        Some(node @ Node::Run { text, .. }) => {
-            operator_class(node).is_none()
-                && !single(text).is_some_and(|c| {
-                    matches!(
-                        default_math_class(c),
-                        Some(MathClass::Punctuation | MathClass::Large)
-                    ) || (opening
-                        && matches!(default_math_class(c), Some(MathClass::Opening)))
-                        || (!opening
-                            && matches!(default_math_class(c), Some(MathClass::Closing)))
-                })
-        }
-        Some(_) => true,
-    };
     let quoted =
         |node: Option<&Node>| matches!(node, Some(Node::Run { spaced: true, .. }));
     let nodes: Vec<Node> = nodes.into_iter().map(Node::spaced_operators).collect();
@@ -834,6 +817,33 @@ fn spaced_operators(nodes: Vec<Node>) -> Vec<Node> {
     let shown: Vec<usize> = (0..nodes.len())
         .filter(|&i| !matches!(nodes[i], Node::Align | Node::Space))
         .collect();
+    // Each shown node's class, a `+` or `-` after an operand binary, as
+    // typst settles them; `None` for an operand of no class.
+    let mut classes: Vec<Option<MathClass>> = Vec::with_capacity(shown.len());
+    for &i in &shown {
+        let class = match &nodes[i] {
+            Node::Op { thick, .. } => {
+                Some(if *thick { MathClass::Relation } else { MathClass::Binary })
+            }
+            Node::Run { text, plain: false, spaced: false } => {
+                single(text).and_then(default_math_class)
+            }
+            _ => None,
+        };
+        let after_operand = classes.last().is_some_and(|prev| {
+            matches!(
+                prev,
+                None | Some(
+                    MathClass::Normal
+                        | MathClass::Alphabetic
+                        | MathClass::Closing
+                        | MathClass::Fence
+                )
+            )
+        });
+        let binary = class == Some(MathClass::Vary) && after_operand;
+        classes.push(if binary { Some(MathClass::Binary) } else { class });
+    }
     let mut out = nodes.clone();
     for (k, &i) in shown.iter().enumerate() {
         let Some(class) = operator_class(&nodes[i]) else { continue };
@@ -842,25 +852,60 @@ fn spaced_operators(nodes: Vec<Node>) -> Vec<Node> {
         // Right after an alignment point, typst spaces an operator on both
         // sides, as `PowerPoint` does in an array's rows.
         let aligned = i > 0 && matches!(nodes[i - 1], Node::Align);
-        let left = aligned || operand(before, true);
-        let right = operand(after, false);
+        let class = if aligned && class == MathClass::Vary {
+            MathClass::Binary
+        } else {
+            classes[k].unwrap_or(class)
+        };
         // A sign (`+` or `-` with no operand before it) typst sets tight.
-        if class == MathClass::Vary && !left {
+        // After an operator set as normal text, it is normal text too:
+        // `PowerPoint` would take it for a binary operator after text.
+        if class == MathClass::Vary {
+            if k > 0
+                && matches!(out[shown[k - 1]], Node::Op { .. })
+                && let Node::Run { text, .. } = &nodes[i]
+            {
+                out[i] = Node::Op {
+                    text: text.clone(),
+                    left: false,
+                    right: false,
+                    thick: false,
+                };
+            }
             continue;
         }
+        let relation = class == MathClass::Relation;
+        let left = aligned
+            || k.checked_sub(1)
+                .is_some_and(|k| side_spaced(relation, classes[k], true));
+        let right = classes
+            .get(k + 1)
+            .is_some_and(|&next| side_spaced(relation, next, false));
         let start = before.is_none() && !aligned;
         if (quoted(before) || quoted(after) || (start && right))
             && let Node::Run { text, .. } = &nodes[i]
         {
-            out[i] = Node::Op {
-                text: text.clone(),
-                left,
-                right,
-                thick: class == MathClass::Relation,
-            };
+            out[i] = Node::Op { text: text.clone(), left, right, thick: relation };
         }
     }
     out
+}
+
+/// Whether typst spaces an operator (a relation or a binary operator) on
+/// the side of a neighbour of the given class, which is `before` it or
+/// after it: not beside punctuation, after an opening or before a closing
+/// delimiter, a relation beside a relation, or a binary operator beside a
+/// relation, which takes the space. A binary operator after another
+/// leaves the space to the first.
+fn side_spaced(relation: bool, neighbour: Option<MathClass>, before: bool) -> bool {
+    match neighbour {
+        Some(MathClass::Punctuation) => false,
+        Some(MathClass::Opening) if before => false,
+        Some(MathClass::Closing) if !before => false,
+        Some(MathClass::Relation) => false,
+        Some(MathClass::Binary) => relation || !before,
+        _ => true,
+    }
 }
 
 /// Horizontal spacing as a space character of about its width.
