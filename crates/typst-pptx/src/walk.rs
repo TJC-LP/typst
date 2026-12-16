@@ -594,6 +594,9 @@ struct OpenTag {
     /// For links: where the link goes, or `None` for a place in the
     /// document no page shows.
     link: Option<Link>,
+    /// Whether the link is a link element's own, as opposed to one a
+    /// reference, an outline entry or a citation makes of its content.
+    own_link: bool,
     /// For lists and enums: index into `Walker::lists`.
     list: Option<usize>,
 }
@@ -1182,6 +1185,7 @@ impl Walker {
         let mut kind = TagKind::Other;
         let mut scope = None;
         let mut link_to = None;
+        let mut own_link = false;
         let mut list = None;
         let mut equation = None;
         let in_list = self.tags.iter().any(|t| matches!(t.kind, TagKind::List(_)));
@@ -1224,6 +1228,7 @@ impl Walker {
         } else if let Some(link) = elem.to_packed::<LinkElem>() {
             kind = TagKind::Link;
             link_to = self.link(&link.dest);
+            own_link = true;
         } else if elem.is::<LinkMarker>() {
             // What a link, a reference or an outline entry links. A marker
             // without a link item inside it is left to the link around it,
@@ -1420,6 +1425,7 @@ impl Walker {
             kind,
             scope,
             link: link_to,
+            own_link,
             list,
             equation,
         });
@@ -1481,7 +1487,10 @@ impl Walker {
         // Typst numbers only display equations.
         let numbered = block && eq.numbering.get_ref(none).is_some();
         // An equation in a link stays as its glyphs, which keep the link.
-        let linked = self.tags.iter().any(|t| t.link.is_some());
+        // One in a reference, an outline entry or a citation is math
+        // without the jump, which the text around it keeps: a heading's
+        // equation stays math in the outline that lists it.
+        let linked = self.tags.iter().any(|t| t.own_link && t.link.is_some());
         let omml = if linked {
             Err("it is in a link, which its glyphs keep".to_string())
         } else {
@@ -1887,6 +1896,8 @@ impl Walker {
         run.ascent = (y - rect.y).max(0.0) / size;
         run.descent = (rect.bottom() - y).max(0.0) / size;
         run.math = true;
+        // Office Math holds no click action.
+        run.style.link = None;
         run.picture = picture;
         run.omml = Some(MathZone {
             omml: omml.xml,

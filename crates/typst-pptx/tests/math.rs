@@ -559,6 +559,42 @@ fn an_equation_in_a_link_stays_as_its_linked_glyphs() {
 }
 
 #[test]
+fn an_equation_in_an_outline_entry_or_a_reference_stays_math() {
+    // The outline lists a heading with an equation, and a reference's
+    // supplement holds one: each is math, without the jump, and the text
+    // around it keeps the jump to the heading's slide.
+    let deck = deck(
+        "#set heading(numbering: \"1.\")\n\
+         #outline()\n#pagebreak()\n\
+         == Sub $a+b$ <sub>\n#pagebreak()\n\
+         See @sub[Part $c^2$].",
+    );
+    assert!(
+        deck.report.issues.iter().all(|i| i.kind != IssueKind::Math),
+        "{:?}",
+        deck.report.issues
+    );
+    for (n, word, to) in [(1, "Sub", "slide2.xml"), (3, "Part", "slide2.xml")] {
+        let slide = deck.slide(n);
+        let found = equations(&slide);
+        assert_eq!(found.len(), 1, "{slide}");
+        assert!(!found[0].contains("hlinkClick"), "{}", found[0]);
+        let rels = deck.slide_rels(n);
+        let id = rels
+            .split("<Relationship ")
+            .find(|r| r.contains(&format!("Target=\"{to}\"")))
+            .and_then(|r| r.split("Id=\"").nth(1))
+            .and_then(|r| r.split('"').next())
+            .unwrap_or_else(|| panic!("no relationship to {to} in {rels}"));
+        let run = elements(&slide, "a:r")
+            .into_iter()
+            .find(|r| texts(r).contains(word))
+            .unwrap_or_else(|| panic!("no run {word} in {slide}"));
+        assert!(run.contains(&format!("<a:hlinkClick r:id=\"{id}\"")), "{run}");
+    }
+}
+
+#[test]
 fn text_styled_inside_an_equation_stays_as_typst_drew_it() {
     // A term in another colour: Office Math sets an equation in one, so a
     // display equation is a picture of it, as typst drew it.
