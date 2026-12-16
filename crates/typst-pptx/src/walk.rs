@@ -483,7 +483,8 @@ enum ListNumbering {
 struct LastText {
     y: f64,
     size: f64,
-    color: Option<Rgb>,
+    /// Its colour, and how opaque that is.
+    color: Option<(Rgb, u8)>,
     script: bool,
     deco: DecoMetrics,
 }
@@ -2010,16 +2011,15 @@ impl Walker {
                 matches!(weight, 400 | 700) && style::is_normal_width(font),
             ),
         };
-        let (color, color_issue) = match style::paint_color(&text.fill) {
-            PaintColor::Solid(rgb, 255) => (Some(rgb), None),
-            PaintColor::Solid(rgb, _) => {
-                (Some(rgb), Some("is drawn translucent; the deck draws it opaque"))
-            }
-            PaintColor::Gradient(rgb) => {
-                (Some(rgb), Some("has a gradient fill; the deck uses its first colour"))
-            }
+        let (color, alpha, color_issue) = match style::paint_color(&text.fill) {
+            PaintColor::Solid(rgb, alpha) => (Some(rgb), alpha, None),
+            PaintColor::Gradient(rgb) => (
+                Some(rgb),
+                255,
+                Some("has a gradient fill; the deck uses its first colour"),
+            ),
             PaintColor::Other => {
-                (None, Some("has a tiling fill; the deck uses the default colour"))
+                (None, 255, Some("has a tiling fill; the deck uses the default colour"))
             }
         };
         if let Some(why) = color_issue {
@@ -2047,6 +2047,7 @@ impl Walker {
                 bold,
                 italic,
                 color,
+                alpha,
                 underline: marks.underline.is_some(),
                 strike: marks.strike.is_some(),
                 script: marks.script,
@@ -2086,7 +2087,7 @@ impl Walker {
         self.last_text = Some(LastText {
             y,
             size,
-            color,
+            color: color.map(|rgb| (rgb, alpha)),
             script: marks.script.is_some(),
             deco: style::deco_metrics(font, size),
         });
@@ -2342,7 +2343,7 @@ impl Walker {
             return false;
         };
         let colour = match style::paint_color(&stroke.paint) {
-            PaintColor::Solid(rgb, 255) => Some(rgb),
+            PaintColor::Solid(rgb, alpha) => Some((rgb, alpha)),
             _ => None,
         };
         let drawn = stroke.thickness.to_pt() * scale;
@@ -2363,9 +2364,12 @@ impl Walker {
             };
             let mut how = vec![];
             if !own_colour {
-                how.push(colour.map_or("in a paint that isn't one colour".into(), |c| {
-                    format!("in #{:02x}{:02x}{:02x}", c.r, c.g, c.b)
-                }));
+                how.push(colour.map_or(
+                    "in a paint that isn't one colour".into(),
+                    |(c, a)| {
+                        format!("in #{:02x}{:02x}{:02x}{}", c.r, c.g, c.b, alpha_hex(a))
+                    },
+                ));
             }
             if !own_thickness {
                 how.push(format!("{drawn:.1} pt thick"));
@@ -3397,6 +3401,11 @@ fn item_part(elem: &Content, in_list: bool) -> Option<ScopeKind> {
     }
 }
 
+/// An alpha as the end of a `#rrggbbaa` colour, or nothing for opaque.
+fn alpha_hex(alpha: u8) -> String {
+    if alpha == 255 { String::new() } else { format!("{alpha:02x}") }
+}
+
 /// The scale of a transform that only scales uniformly and translates.
 fn uniform_scale(ts: Transform) -> Option<f64> {
     let (sx, sy) = (ts.sx.get(), ts.sy.get());
@@ -3729,6 +3738,7 @@ mod tests {
                     bold: weight >= 600,
                     italic: false,
                     color: Some(Rgb { r: 0, g: 0, b: 0 }),
+                    alpha: 255,
                     underline: false,
                     strike: false,
                     script,

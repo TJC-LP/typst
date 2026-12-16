@@ -24,6 +24,8 @@ pub struct TextStyle {
     pub underline: bool,
     pub strikethrough: bool,
     pub color: Option<Rgb>,
+    /// How opaque `color` is, from 0 to 255; `None` is opaque.
+    pub alpha: Option<u8>,
     pub baseline: Option<BaselineShift>,
     /// Letter spacing in pt (`a:rPr/@spc`); `None` keeps the font's.
     pub spacing_pt: Option<Pt>,
@@ -106,6 +108,7 @@ impl Default for TextStyle {
             underline: false,
             strikethrough: false,
             color: None,
+            alpha: None,
             baseline: None,
             spacing_pt: None,
         }
@@ -130,6 +133,7 @@ impl From<&crate::model::TextStyle> for TextStyle {
             underline: style.underline,
             strikethrough: style.strikethrough,
             color: style.color,
+            alpha: style.alpha,
             baseline: style.baseline,
             spacing_pt: style.spacing_pt,
         }

@@ -76,6 +76,8 @@ pub struct RunStyle {
     pub bold: bool,
     pub italic: bool,
     pub color: Option<Rgb>,
+    /// How opaque the colour is (255 is opaque).
+    pub alpha: u8,
     pub underline: bool,
     pub strike: bool,
     pub script: Option<Script>,

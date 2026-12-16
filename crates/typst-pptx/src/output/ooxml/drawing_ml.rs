@@ -829,6 +829,14 @@ impl RPrBuilder {
         self
     }
 
+    /// Add solid fill color `alpha` opaque, out of 255; `None` or 255 is
+    /// opaque.
+    #[must_use]
+    pub fn solid_fill_alpha(mut self, r: u8, g: u8, b: u8, alpha: Option<u8>) -> Self {
+        self.children.push(solid_fill_rgba(r, g, b, alpha));
+        self
+    }
+
     /// Add hyperlink click action. The link keeps the run's own colour
     /// (`ahyp:hlinkClr val="tx"`, written as `PowerPoint` writes it);
     /// without it, `PowerPoint` draws linked text in the theme's hyperlink

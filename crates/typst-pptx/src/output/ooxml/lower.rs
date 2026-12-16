@@ -1307,7 +1307,7 @@ pub fn lower_text_run(run: &TextRun, rels: &mut RelationshipManager) -> Element 
 
     // Color
     if let Some(rgb) = run.style.color {
-        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+        r_pr = r_pr.solid_fill_alpha(rgb.r, rgb.g, rgb.b, run.style.alpha);
     }
 
     if let Some(spacing) = run.style.spacing_pt {
@@ -1367,7 +1367,7 @@ pub const MATH_FONT: &str = "Cambria Math";
 fn lower_math(math: &MathZone, run: &TextRun) -> Element {
     let mut r_pr = a::r_pr().lang("en-US").sz(pt_to_hundredths(run.style.size_pt));
     if let Some(rgb) = run.style.color {
-        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+        r_pr = r_pr.solid_fill_alpha(rgb.r, rgb.g, rgb.b, run.style.alpha);
     }
     let r_pr = super::serialize_fragment(&r_pr.latin(MATH_FONT).build());
     let omml = math.omml.replace("<a:rPr/>", &r_pr);
@@ -1631,9 +1631,9 @@ fn lower_text_run_with_defaults(
     }
 
     if let Some(rgb) = run.style.color
-        && template_style.color != Some(rgb)
+        && (template_style.color != Some(rgb) || run.style.alpha.is_some_and(|a| a < 255))
     {
-        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+        r_pr = r_pr.solid_fill_alpha(rgb.r, rgb.g, rgb.b, run.style.alpha);
     }
 
     if let Some(spacing) = run.style.spacing_pt {
@@ -1902,6 +1902,27 @@ mod tests {
         assert!(xml.contains("<a:hlinkClick"));
         assert!(xml.contains("r:id=\"rId1\""));
         assert_eq!(rels.len(), 1);
+    }
+
+    #[test]
+    fn lower_text_run_writes_a_see_through_colour() {
+        let run = TextRun {
+            text: "Faint".to_string(),
+            style: TextStyle {
+                color: Some(Rgb { r: 0, g: 0, b: 0 }),
+                alpha: Some(102),
+                ..default_text_style()
+            },
+            ..TextRun::default()
+        };
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_text_run(&run, &mut rels));
+        assert!(
+            xml.contains(
+                r#"<a:solidFill><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:solidFill>"#
+            ),
+            "{xml}"
+        );
     }
 
     #[test]

@@ -77,6 +77,10 @@ pub struct TextStyle {
     /// Text color, written as `a:rPr/a:solidFill/a:srgbClr` (hex `RRGGBB`); `None` inherits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// How opaque the text color is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
     /// Superscript/subscript shift (`a:rPr/@baseline`); `None` = normal baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineShift>,

@@ -1545,7 +1545,10 @@ impl<'a> Expected<'a> {
             style.size_pt = Some(own);
         }
         let colour = |c: Option<Rgb>| c.is_some() && c == run.style.color;
-        if colour(first.color) || colour(level.and_then(|l| l.color)) {
+        // A see-through colour is written: the template's is opaque.
+        if (colour(first.color) || colour(level.and_then(|l| l.color)))
+            && style.alpha.is_none()
+        {
             style.color = None;
         }
         let flag = |value: bool, own: Option<bool>, level: Option<bool>| {
@@ -2644,6 +2647,7 @@ fn text_run(run: &Run) -> TextRun {
             underline: style.underline,
             strikethrough: style.strike,
             color: style.color,
+            alpha: (style.alpha < 255).then_some(style.alpha),
             baseline: style.script.map(|s| match s {
                 Script::Sub => BaselineShift::Subscript,
                 Script::Super => BaselineShift::Superscript,
@@ -2754,6 +2758,7 @@ mod tests {
             bold,
             italic: false,
             color: Some(INK),
+            alpha: 255,
             underline: false,
             strike: false,
             script: None,
