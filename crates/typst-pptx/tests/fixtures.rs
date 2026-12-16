@@ -60,6 +60,7 @@ fixtures! {
     flow_line_dots_direction: "flow/line_dots_direction.typ",
     flow_links: "flow/links.typ",
     flow_loops_and_tables: "flow/loops_and_tables.typ",
+    flow_math_polish: "flow/math_polish.typ",
     flow_multi_slide_nested_lists: "flow/multi_slide_nested_lists.typ",
     flow_outline_links: "flow/outline_links.typ",
     flow_see_through_and_turned: "flow/see_through_and_turned.typ",
