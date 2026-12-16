@@ -555,6 +555,25 @@ fn link_shapes(deck: &Deck, n: usize) -> Vec<LinkShape> {
         .collect()
 }
 
+/// Asserts that each shape on slide `n` a click follows comes after
+/// every text box that holds math in the slide's shape tree: over it, so
+/// a click in a slide show reaches it.
+fn links_over_math(deck: &Deck, n: usize) {
+    let slide = deck.slide(n);
+    let shapes = support::shapes(&slide);
+    let links = |sp: &String| {
+        elements(sp, "p:cNvPr")
+            .first()
+            .is_some_and(|c| c.contains("<a:hlinkClick"))
+    };
+    let math = shapes.iter().rposition(|sp| sp.contains("<a14:m"));
+    let link = shapes.iter().position(links);
+    let (Some(math), Some(link)) = (math, link) else {
+        panic!("no math or no shape that links on slide {n}: {slide}");
+    };
+    assert!(link > math, "a shape that links is under the math: {slide}");
+}
+
 #[test]
 fn an_equation_in_a_link_is_math_under_a_shape_that_links() {
     // In a line or on its own: math, with a clear shape over it that
@@ -577,6 +596,7 @@ fn an_equation_in_a_link_is_math_under_a_shape_that_links() {
     let (_, _, (_, y2, w2, h2)) = links[1];
     assert!(w1 > 30.0 && w1 < 80.0 && h1 > 15.0 && h1 < 40.0, "{links:?}");
     assert!(w2 > 5.0 && w2 < 30.0 && h2 > 30.0 && y2 > y1 + h1, "{links:?}");
+    links_over_math(&deck, 1);
     // Outside a link, an equation has no shape that links.
     let deck = self::deck("$ x^2 $");
     assert!(link_shapes(&deck, 1).is_empty(), "{}", deck.slide(1));
@@ -635,6 +655,7 @@ fn an_equation_that_links_to_a_slide_stays_math() {
     assert_eq!(links.len(), 1, "{}", deck.slide(1));
     assert_eq!((links[0].0.as_str(), links[0].1), ("slide2.xml", true));
     assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    links_over_math(&deck, 1);
 
     // A link to the slide it is on is left off, and its clear shape
     // with it: in a list item and in a table's cell.

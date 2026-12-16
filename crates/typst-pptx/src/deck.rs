@@ -197,8 +197,11 @@ pub(crate) fn build(
         for graphic in graphics {
             items.push((graphic.order(), assets.item(graphic, &mut slide_report)));
         }
-        for (order, rect, link) in page.links {
-            items.push((order, link_area(rect, &link)));
+        // Link areas go over everything else on the slide, the text box
+        // that holds what they link included: a click in a slide show
+        // reaches the topmost shape under it.
+        for (_, rect, link) in page.links {
+            items.push((usize::MAX, link_area(rect, &link)));
         }
         for chart in page.charts {
             slide_report.charts += 1;
