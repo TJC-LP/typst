@@ -819,9 +819,13 @@ struct FoundEquation {
     numbered: bool,
     /// The equation as OMML, or why it can't be.
     omml: Result<math::Omml, String>,
-    /// What typst links of it: each link's location, where it goes, and
-    /// what it draws of the equation in it.
-    links: Vec<(Location, Link, Rect)>,
+    /// What typst links of it: each link's location, the page, where it
+    /// goes, and what it draws of the equation in it on that page.
+    links: Vec<(Location, usize, Link, Rect)>,
+    /// For a display equation typst breaks across pages, what it draws
+    /// on each page after its first: each text's or line's frame order,
+    /// extent, and the item where it is.
+    later: BTreeMap<usize, Vec<(usize, Rect, Drawn)>>,
     /// A display equation's own paragraph scope.
     scope: Option<usize>,
     /// Where its runs start in `Walker::runs`.
@@ -1118,6 +1122,9 @@ impl Walker {
                         let math =
                             text.font.font().info().flags.contains(FontFlags::MATH);
                         let drawn = (item.clone(), *pos, ts);
+                        if self.later_page(e, extent, drawn.clone()) {
+                            continue;
+                        }
                         self.equations[e].texts.push((self.order, extent, math, drawn));
                         let y = pos.transform(ts).y.to_pt();
                         self.equations[e].placed.push((self.groups.clone(), Some(y)));
@@ -1516,6 +1523,7 @@ impl Walker {
             numbered,
             omml,
             links: vec![],
+            later: BTreeMap::new(),
             scope,
             runs: self.runs.len(),
             tag_y: at.y.to_pt(),
@@ -1528,11 +1536,26 @@ impl Walker {
     }
 
     /// The innermost open equation that becomes `PowerPoint` math or a
-    /// picture, while on the page it started on.
+    /// picture, while on the page it started on, or for a display
+    /// equation, on any (see [`Self::equation_pages`]).
     fn in_equation(&self) -> Option<usize> {
         let e = self.tags.iter().rev().find_map(|t| t.equation)?;
         let found = &self.equations[e];
-        ((found.omml.is_ok() || found.block) && found.page == self.page).then_some(e)
+        ((found.omml.is_ok() || found.block) && (found.page == self.page || found.block))
+            .then_some(e)
+    }
+
+    /// Whether equation `e` started on another page than this one: what it
+    /// draws here is kept apart (see [`Self::equation_pages`]).
+    fn later_page(&mut self, e: usize, rect: Rect, drawn: Drawn) -> bool {
+        let page = self.page;
+        let found = &mut self.equations[e];
+        if found.page == page {
+            return false;
+        }
+        found.later.entry(page).or_default().push((self.order, rect, drawn));
+        self.equation_link(e, rect);
+        true
     }
 
     /// The group a tag at `at` is in, if any, and whether that group is
@@ -1637,6 +1660,9 @@ impl Walker {
         );
         self.extend_placeholders(bbox);
         let item = FrameItem::Shape(shape.clone(), typst::syntax::Span::detached());
+        if self.later_page(e, bbox, (item.clone(), pos, ts)) {
+            return;
+        }
         self.equations[e].shapes.push((bbox, detached, (item, pos, ts)));
         self.equation_link(e, bbox);
     }
@@ -1649,18 +1675,22 @@ impl Walker {
             return;
         };
         let Some(link) = &tag.link else { return };
+        let page = self.page;
         let links = &mut self.equations[e].links;
-        match links.iter_mut().find(|(location, ..)| *location == tag.location) {
+        match links
+            .iter_mut()
+            .find(|(location, p, ..)| *location == tag.location && *p == page)
+        {
             Some((.., area)) => *area = area.union(rect),
-            None => links.push((tag.location, link.clone(), rect)),
+            None => links.push((tag.location, page, link.clone(), rect)),
         }
     }
 
     /// Lays a see-through shape over each area of an equation that typst
     /// links, on its page, that goes where the link goes: `PowerPoint` math
     /// holds no click action, and a picture one only as a whole.
-    fn link_areas(&mut self, page: usize, links: Vec<(Location, Link, Rect)>) {
-        for (_, link, rect) in links {
+    fn link_areas(&mut self, links: Vec<(Location, usize, Link, Rect)>) {
+        for (_, page, link, rect) in links {
             let order = self.next_order();
             if let Some(read) = self.pages.get_mut(&page) {
                 read.links.push((order, rect, link));
@@ -1683,6 +1713,10 @@ impl Walker {
             return;
         }
         let links = std::mem::take(&mut found.links);
+        if !found.later.is_empty() {
+            self.equation_pages(e, links);
+            return;
+        }
         let omml = found.omml.clone();
         let (page, block, numbered, tag_y) =
             (found.page, found.block, found.numbered, found.tag_y);
@@ -1818,7 +1852,7 @@ impl Walker {
                         ),
                     ));
                 }
-                self.link_areas(page, links);
+                self.link_areas(links);
                 self.runs.extend(rest);
                 return;
             }
@@ -1949,7 +1983,74 @@ impl Walker {
         });
         self.runs.push(raw);
         self.runs.extend(rest);
-        self.link_areas(page, links);
+        self.link_areas(links);
+    }
+
+    /// The end of display equation `e`, which typst broke across pages: a
+    /// picture of its part on each page, as typst drew it there. As math,
+    /// each slide would show all its rows, or the first its whole and the
+    /// others theirs again.
+    fn equation_pages(&mut self, e: usize, links: Vec<(Location, usize, Link, Rect)>) {
+        let found = &mut self.equations[e];
+        let first = found.page;
+        let from = found.runs.min(self.runs.len());
+        // Each page's part: its texts' frame orders, its extent, its items.
+        let mut parts: BTreeMap<usize, (Vec<usize>, Rect, Vec<Drawn>)> = BTreeMap::new();
+        let mut add = |page: usize, order: Option<usize>, rect: Rect, drawn: Drawn| {
+            let part = parts.entry(page).or_insert_with(|| (vec![], rect, vec![]));
+            part.0.extend(order);
+            part.1 = part.1.union(rect);
+            part.2.push(drawn);
+        };
+        for (order, rect, _, drawn) in std::mem::take(&mut found.texts) {
+            add(first, Some(order), rect, drawn);
+        }
+        for (rect, _, drawn) in std::mem::take(&mut found.shapes) {
+            add(first, None, rect, drawn);
+        }
+        for (page, items) in std::mem::take(&mut found.later) {
+            for (order, rect, drawn) in items {
+                let text = matches!(drawn.0, FrameItem::Text(_));
+                add(page, text.then_some(order), rect, drawn);
+            }
+        }
+        let mut drawn = BTreeSet::new();
+        for (&page, (orders, rect, items)) in &parts {
+            let Some(png) = self.render_equation(*rect, items.clone()) else {
+                // Its glyphs stay text on that page.
+                continue;
+            };
+            drawn.extend(orders.iter().copied());
+            let order = orders.iter().copied().min().unwrap_or_else(|| self.next_order());
+            self.mark_in_table(order);
+            let placeholder = self.open_placeholder();
+            if let Some(read) = self.pages.get_mut(&page) {
+                read.graphics.push(Graphic::Picture {
+                    order,
+                    rect: *rect,
+                    ext: "png",
+                    bytes: png,
+                    placeholder,
+                    rotation: 0.0,
+                });
+            }
+        }
+        if let Some(read) = self.pages.get_mut(&first) {
+            read.issues.push(Issue::new(
+                first,
+                IssueKind::Math,
+                format!(
+                    "an equation typst breaks across {} pages is drawn as a picture of \
+                     its part on each, which PowerPoint can't edit",
+                    parts.len()
+                ),
+            ));
+        }
+        // Its glyphs are in the pictures.
+        let rest: Vec<RawRun> = self.runs.drain(from..).collect();
+        self.runs
+            .extend(rest.into_iter().filter(|r| !drawn.contains(&r.order)));
+        self.link_areas(links);
     }
 
     /// Draws the lines an equation kept aside after all.

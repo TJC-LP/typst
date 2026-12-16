@@ -941,18 +941,42 @@ fn equations_typst_draws_otherwise_but_alike_stay_math() {
             assert!(math_issues(&deck).is_empty(), "{source}: {:?}", math_issues(&deck));
         }
     }
+}
 
-    // An equation typst breaks across pages: math on its first, as
-    // before, not a picture of its first page's part.
+#[test]
+fn an_equation_typst_breaks_across_pages_shows_each_page_s_rows() {
+    // Each slide shows the rows typst set on its page, as typst drew them:
+    // a picture of them, not math with every row, nor its rows again as
+    // text.
     let source = "#set page(width: 300pt, height: 120pt)\n\
                   #show math.equation: set block(breakable: true)\n\
-                  #v(50pt)\n$ a \\ b \\ c \\ d \\ e \\ f \\ g \\ h \\ i $";
+                  #v(50pt)\n$ a &= b \\ c &= d \\ e &= f \\ g &= h \\ i &= j \\ k &= l $\n\
+                  After.";
     let pptx = export(&compile_str(source));
     package::assert_valid(&pptx.bytes, source);
     let deck = Deck::new(pptx);
     assert!(deck.slide_count() >= 2);
-    assert_eq!(equations(&deck.slide(1)).len(), 1, "{}", deck.slide(1));
-    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    for n in 1..=deck.slide_count() {
+        let slide = deck.slide(n);
+        assert!(equations(&slide).is_empty(), "{n}: {slide}");
+        assert_eq!(elements(&slide, "p:pic").len(), 1, "{n}: {slide}");
+        let text = texts(&slide);
+        assert!(!text.contains('𝑎') && !text.contains('𝑘'), "{n}: {text}");
+    }
+    assert!(texts(&deck.slide(deck.slide_count())).contains("After."));
+    let issues = math_issues(&deck);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("breaks across"), "{issues:?}");
+
+    // A link in it: a clear shape over it on the page it is on.
+    let source = "#set page(width: 300pt, height: 120pt)\n\
+                  #show math.equation: set block(breakable: true)\n\
+                  #v(50pt)\n$ a \\ b \\ c \\ d \\ #link(\"https://example.com\")[$e$] \\ f $";
+    let deck = Deck::new(export(&compile_str(source)));
+    let pages: Vec<usize> = (1..=deck.slide_count())
+        .filter(|&n| !link_shapes(&deck, n).is_empty())
+        .collect();
+    assert_eq!(pages, [deck.slide_count()], "{:?}", deck.report.issues);
 }
 
 #[test]
