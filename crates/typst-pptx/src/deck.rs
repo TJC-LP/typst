@@ -49,7 +49,7 @@ use crate::pagination;
 use crate::report::{Issue, IssueKind, RegionReport, Report, SlideReport};
 use crate::style::{self, Link, Rect, Script};
 use crate::walk::{
-    CellRead, ChartRead, Graphic, Marker, PageRead, Para, Region, Run, TableRead,
+    CellRead, ChartRead, Graphic, Marker, PageRead, Para, Region, Run, TableRead, Turn,
     clip_text,
 };
 
@@ -274,14 +274,20 @@ pub(crate) fn build(
             .filter(|(index, _)| !in_placeholders.contains(index))
             .map(|(_, table)| table.rect)
             .collect();
-        beside.extend(boxes.iter().filter_map(|(group, _)| lines_rect(group)));
+        beside.extend(boxes.iter().filter_map(|(group, _)| {
+            let rect = lines_rect(group)?;
+            Some(group[0].turn.map_or(rect, |turn| turn.bounds(rect)))
+        }));
         for (group, direct) in boxes {
             let order = group.iter().map(|p| p.order).max().unwrap_or(0);
-            let mut text_box = match direct {
-                Some(spec) => {
+            let mut text_box = match (direct, group[0].turn) {
+                (Some(spec), _) => {
                     direct_text_box(&group, spec, template, page.number, &mut issues)
                 }
-                None => text_box(&group, page.number, size, &beside, &mut issues),
+                (None, Some(turn)) => {
+                    turned_text_box(&group, turn, page.number, &mut issues)
+                }
+                (None, None) => text_box(&group, page.number, size, &beside, &mut issues),
             };
             // A display equation's box: for readers without Office Math, the
             // equation as typst drew it.
@@ -380,7 +386,14 @@ impl Assets {
     fn item(&mut self, graphic: Graphic, report: &mut SlideReport) -> DeckItem {
         match graphic {
             Graphic::Shape {
-                rect, kind, fill, stroke, corner_radius, reversed, ..
+                rect,
+                kind,
+                fill,
+                stroke,
+                corner_radius,
+                reversed,
+                rotation,
+                ..
             } => {
                 report.shapes += 1;
                 DeckItem::Shape {
@@ -404,12 +417,16 @@ impl Assets {
                     reversed,
                     paragraphs: vec![],
                     text_style: None,
-                    rotation_deg: 0.0,
+                    rotation_deg: rotation,
                 }
             }
-            Graphic::Picture { rect, ext, bytes, .. } => {
+            Graphic::Picture { rect, ext, bytes, rotation, .. } => {
                 report.pictures += 1;
-                self.image(ext, bytes, rect)
+                let mut picture = self.image(ext, bytes, rect);
+                if let DeckItem::Picture { rotation_deg, .. } = &mut picture {
+                    *rotation_deg = rotation;
+                }
+                picture
             }
         }
     }
@@ -512,6 +529,8 @@ struct Prepared {
     snippet: String,
     /// A display equation's paragraph: centred, in a box of its own.
     display: bool,
+    /// The turn of the turned group it is in (see [`Para::turn`]).
+    turn: Option<Turn>,
 }
 
 /// Prepares a paragraph: trims it, sizes sub- and superscripts, finds its
@@ -766,6 +785,7 @@ fn prepare(para: &Para, slide: usize, issues: &mut Vec<Issue>) -> Vec<Prepared> 
             placeholder: para.placeholder.clone(),
             snippet: snippet.clone(),
             display,
+            turn: para.turn,
         });
     }
     out
@@ -1648,6 +1668,7 @@ fn marker_paragraph(m: &Marker, para: &Para) -> Prepared {
         placeholder: para.placeholder.clone(),
         snippet: m.text.clone(),
         display: false,
+        turn: para.turn,
     }
 }
 
@@ -1983,7 +2004,8 @@ fn group_boxes(prepared: Vec<Prepared>) -> Vec<Vec<Prepared>> {
 /// `PowerPoint` numbers it on from its list's items in the box.
 fn joins(group: &[Prepared], p: &Prepared) -> bool {
     let (first, prev) = (&group[0], &group[group.len() - 1]);
-    if p.cell || first.cell || p.placeholder != first.placeholder {
+    if p.cell || first.cell || p.placeholder != first.placeholder || p.turn != first.turn
+    {
         return false;
     }
     // `PowerPoint` sets a display equation's lines in heights of its own.
@@ -2309,6 +2331,30 @@ fn text_box(
     let mut text_box =
         DeckTextBox::new(frame, vec![], paragraphs, Some(true), None, false, false);
     text_box.insets = insets;
+    text_box
+}
+
+/// The text box for paragraphs typst turned: laid out upright where the
+/// walk put them, then turned into place about the box's centre. Its
+/// lines stay as typst set them, past the slide's edges too: what a box
+/// beside it upright would be in its way is not, turned.
+fn turned_text_box(
+    group: &[Prepared],
+    turn: Turn,
+    slide: usize,
+    issues: &mut Vec<Issue>,
+) -> DeckTextBox {
+    const ANYWHERE: Size = Size { w_pt: 1e6, h_pt: 1e6 };
+    let mut text_box = text_box(group, slide, ANYWHERE, &[], issues);
+    let bounds = text_box.bounds;
+    let placed = turn.place(Rect::new(
+        bounds.origin.x_pt,
+        bounds.origin.y_pt,
+        bounds.size.w_pt,
+        bounds.size.h_pt,
+    ));
+    text_box.bounds = model_rect(placed);
+    text_box.rotation_deg = turn.degrees();
     text_box
 }
 
@@ -2851,6 +2897,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: Some(false),
             placeholder: Some("content_1".into()),
         }
@@ -2882,6 +2929,7 @@ mod tests {
             table_cell: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         }
@@ -3099,6 +3147,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3143,6 +3192,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3251,6 +3301,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3291,6 +3342,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3520,6 +3572,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: Some(true),
             placeholder: None,
         };

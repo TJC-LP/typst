@@ -28,8 +28,8 @@ use std::sync::Arc;
 use typst::foundations::{Content, Packed, Smart};
 use typst::introspection::{Introspector, Location, Tag};
 use typst::layout::{
-    Frame, FrameItem, GroupItem, HAlignment, Length, PlaceElem, Point, Rel, Sides,
-    Sizing, TrackSizings, Transform, VAlignment,
+    Abs, Angle, Frame, FrameItem, GroupItem, HAlignment, Length, PlaceElem, Point, Rel,
+    Sides, Sizing, TrackSizings, Transform, VAlignment,
 };
 use typst::math::EquationElem;
 use typst::model::{
@@ -243,6 +243,9 @@ pub(crate) struct Para {
     /// The direct text box it is drawn in: an index into the page's
     /// `text_boxes`.
     pub text_box: Option<usize>,
+    /// The turn of the turned group it is in: its lines are where they
+    /// would be upright.
+    pub turn: Option<Turn>,
 }
 
 /// A list or enum around a paragraph.
@@ -351,6 +354,9 @@ pub(crate) enum Graphic {
         /// A line drawn from its box's bottom-right to its top-left.
         reversed: bool,
         placeholder: Option<String>,
+        /// How far typst turned it, in degrees clockwise about the centre of
+        /// `rect`, which is where it would be upright.
+        rotation: f64,
     },
     Picture {
         order: usize,
@@ -358,6 +364,8 @@ pub(crate) enum Graphic {
         ext: &'static str,
         bytes: Vec<u8>,
         placeholder: Option<String>,
+        /// As a shape's.
+        rotation: f64,
     },
 }
 
@@ -381,6 +389,93 @@ impl Graphic {
             }
         }
     }
+}
+
+/// Content typst drew turned (`rotate`): the walker lays it out upright,
+/// centred where typst drew it, and the turn takes it from there to where
+/// typst drew it, a rotation about a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Turn(Transform);
+
+impl Turn {
+    /// The turn about `at` by `angle`, after `outer`.
+    fn then(outer: Option<Self>, angle: Angle, at: Point) -> Self {
+        let turn = Transform::rotate_at(angle, at.x, at.y);
+        Self(outer.map_or(turn, |outer| outer.0.pre_concat(turn)))
+    }
+
+    /// How far it turns, in degrees clockwise.
+    pub fn degrees(self) -> f64 {
+        Angle::atan2(self.0.ky.get(), self.0.sx.get()).to_deg()
+    }
+
+    /// Where a rectangle laid out upright goes: as big, its centre where
+    /// the turn takes that. Turned by [`Self::degrees`] about that centre,
+    /// it is where typst drew it.
+    pub fn place(self, rect: Rect) -> Rect {
+        let centre =
+            Point::new(Abs::pt(rect.x + rect.w / 2.0), Abs::pt(rect.y + rect.h / 2.0))
+                .transform(self.0);
+        Rect::new(
+            centre.x.to_pt() - rect.w / 2.0,
+            centre.y.to_pt() - rect.h / 2.0,
+            rect.w,
+            rect.h,
+        )
+    }
+
+    /// The box around a rectangle laid out upright, turned.
+    pub fn bounds(self, rect: Rect) -> Rect {
+        transformed_rect(rect, self.0)
+    }
+}
+
+/// A transform, as far as it is a turn: when it only moves, turns and
+/// scales evenly (no skew, no reflection), the angle it turns by and its
+/// scale.
+fn similarity(ts: Transform) -> Option<(Angle, f64)> {
+    let (a, b, c, d) = (ts.sx.get(), ts.ky.get(), ts.kx.get(), ts.sy.get());
+    let scale = Point::new(Abs::pt(a), Abs::pt(b)).hypot().to_pt();
+    let eps = 1e-6 * scale.max(1.0);
+    (scale > 1e-9 && (a - d).abs() < eps && (b + c).abs() < eps)
+        .then(|| (Angle::atan2(b, a), scale))
+}
+
+/// Why what a turned frame draws can't be laid out upright and turned as a
+/// whole, if it can't: it holds what the deck reads off typst's layout in
+/// place (a table, an equation, a labelled element of the deck template's),
+/// or something skewed, reflected or scaled unevenly.
+fn unturnable(items: &[(Point, FrameItem)]) -> Option<&'static str> {
+    for (_, item) in items {
+        match item {
+            FrameItem::Group(group) => {
+                if similarity(group.transform).is_none() {
+                    return Some(
+                        "it holds something skewed, reflected or scaled unevenly",
+                    );
+                }
+                if let Some(why) = unturnable(group.frame.items().as_slice()) {
+                    return Some(why);
+                }
+            }
+            FrameItem::Tag(Tag::Start(elem, _)) => {
+                if elem.is::<TableElem>() {
+                    return Some("it holds a table");
+                }
+                if elem.is::<EquationElem>() {
+                    return Some("it holds an equation");
+                }
+                if elem
+                    .label()
+                    .is_some_and(|l| l.resolve().as_str().starts_with("pptx:"))
+                {
+                    return Some("it holds a placeholder, chart, picture or text box");
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Reads every page. `templated`: the document carries its template, so
@@ -536,6 +631,8 @@ struct RawRun {
     /// The innermost underline and strike elements around it.
     underline: Option<Location>,
     strike: Option<Location>,
+    /// The turn of the turned group it is in.
+    turn: Option<Turn>,
     /// Baseline in pt.
     y: f64,
     run: Run,
@@ -759,6 +856,14 @@ struct Walker {
     /// The groups being walked, outermost first.
     groups: Vec<OpenGroup>,
     group_ids: usize,
+    /// The turn of the turned groups being walked, laid out upright (see
+    /// [`Turn`]), and how many of `clips` were open outside them (theirs
+    /// are where the page has them, not where the walk lays things out).
+    turn: Option<Turn>,
+    turn_clips: usize,
+    /// Why a group being walked is drawn rotated, skewed or reflected and
+    /// its content is not laid out upright, if it is.
+    unturned: Option<&'static str>,
 }
 
 impl Walker {
@@ -793,6 +898,7 @@ impl Walker {
                     corner_radius: None,
                     reversed: false,
                     placeholder: None,
+                    rotation: 0.0,
                 }),
                 _ => read.issues.push(Issue::new(
                     number,
@@ -836,9 +942,34 @@ impl Walker {
             }
             match item {
                 FrameItem::Group(group) => {
-                    let ts = ts
+                    let mut ts = ts
                         .pre_concat(Transform::translate(pos.x, pos.y))
                         .pre_concat(group.transform);
+                    // A group typst turned: laid out upright, centred where
+                    // typst drew it, and turned back in the deck.
+                    let outer = (self.turn, self.turn_clips, self.unturned);
+                    if !upright(ts) {
+                        match self.turnable(group, ts) {
+                            Ok((angle, scale)) => {
+                                let half = Point::new(
+                                    group.frame.width() / 2.0,
+                                    group.frame.height() / 2.0,
+                                );
+                                let centre = half.transform(ts);
+                                self.turn = Some(Turn::then(self.turn, angle, centre));
+                                self.turn_clips = self.clips.len();
+                                let s = typst::layout::Ratio::new(scale);
+                                ts = Transform::translate(
+                                    centre.x - half.x * scale,
+                                    centre.y - half.y * scale,
+                                )
+                                .pre_concat(Transform::scale(s, s));
+                            }
+                            Err(why) => {
+                                self.unturned.get_or_insert(why);
+                            }
+                        }
+                    }
                     let rect = transformed_rect(
                         Rect::new(
                             0.0,
@@ -907,6 +1038,7 @@ impl Walker {
                     if let Some(scope) = scope {
                         self.close_scope(scope);
                     }
+                    (self.turn, self.turn_clips, self.unturned) = outer;
                 }
                 // Template art the deck has from its template.
                 FrameItem::Text(_) | FrameItem::Shape(..) | FrameItem::Image(..)
@@ -1580,6 +1712,7 @@ impl Walker {
                         ext: "png",
                         bytes: png,
                         placeholder,
+                        rotation: 0.0,
                     });
                     read.issues.push(Issue::new(
                         page,
@@ -1790,6 +1923,7 @@ impl Walker {
             ext: found.ext,
             bytes: std::mem::take(&mut found.bytes),
             placeholder: found.placeholder.take(),
+            rotation: 0.0,
         });
         match (picture, self.pages.get_mut(&page)) {
             (Some(picture), Some(read)) => read.graphics.push(picture),
@@ -1873,8 +2007,66 @@ impl Walker {
     }
 
     /// Reports content that a clip in typst cuts but `PowerPoint` won't.
+    /// Whether a group drawn at `ts`, which turns it, can be laid out
+    /// upright and turned in the deck as a whole: what turns it is a turn
+    /// (no skew, reflection or uneven scale), nothing in it is read in place
+    /// (see [`unturnable`]), and it isn't in something the deck has as a
+    /// whole that it can't turn (a table, a placeholder, an equation, a
+    /// direct text box, a chart's or a picture's preview). The angle, and the
+    /// scale, when it can; why not, when it can't.
+    fn turnable(
+        &self,
+        group: &GroupItem,
+        ts: Transform,
+    ) -> Result<(Angle, f64), &'static str> {
+        if let Some(why) = self.unturned {
+            return Err(why);
+        }
+        let Some(turn) = similarity(ts) else {
+            return Err("it is skewed, reflected or scaled unevenly");
+        };
+        let inside = self.tags.iter().find_map(|t| match t.kind {
+            TagKind::Table(_) | TagKind::Cell(..) => Some("it is in a table"),
+            TagKind::Placeholder(_) => Some("it is in a placeholder"),
+            TagKind::TextBox(_) => Some("it is in a text box"),
+            TagKind::Equation => Some("it is in an equation"),
+            TagKind::Chart(_) | TagKind::Media(_) | TagKind::Art => {
+                Some("it is in a preview")
+            }
+            _ => None,
+        });
+        if let Some(why) = inside {
+            return Err(why);
+        }
+        if let Some(why) = unturnable(group.frame.items().as_slice()) {
+            return Err(why);
+        }
+        Ok(turn)
+    }
+
+    /// Why content drawn rotated or skewed isn't laid out upright and
+    /// turned in the deck (see [`Self::turnable`]).
+    fn why_unturned(&self) -> &'static str {
+        self.unturned.unwrap_or("it is skewed, reflected or scaled unevenly")
+    }
+
+    /// Where something laid out at `rect` goes, and how far it turns: in a
+    /// turned group, see [`Turn::place`].
+    fn turned(&self, rect: Rect) -> (Rect, f64) {
+        match self.turn {
+            Some(turn) => (turn.place(rect), turn.degrees()),
+            None => (rect, 0.0),
+        }
+    }
+
+    /// The clip of the group being walked, where the walk lays things out
+    /// (none for one outside a turned group being walked).
+    fn clip(&self) -> Option<Rect> {
+        self.clips[self.turn_clips..].last().copied()
+    }
+
     fn check_clip(&mut self, rect: Rect, what: &str) {
-        if let Some(clip) = self.clips.last().copied()
+        if let Some(clip) = self.clip()
             && !clip.contains(rect, 0.5)
         {
             self.issue(
@@ -1899,8 +2091,10 @@ impl Walker {
             self.issue(
                 IssueKind::Transform,
                 format!(
-                    "text {:?} is rotated or skewed; it is exported unrotated at its origin",
-                    clip_text(&text.text)
+                    "text {:?} is drawn rotated or skewed and can't be turned in the deck ({}); it is \
+                     exported unrotated at its origin",
+                    clip_text(&text.text),
+                    self.why_unturned()
                 ),
             );
         }
@@ -2114,6 +2308,7 @@ impl Walker {
             cell,
             underline: marks.underline,
             strike: marks.strike,
+            turn: self.turn,
             y,
             run,
         });
@@ -2238,6 +2433,7 @@ impl Walker {
             // A picture holds only what the clip shows; a native shape all.
             self.check_clip(bbox, "a shape");
             let placeholder = self.open_placeholder();
+            let (rect, rotation) = self.turned(rect);
             let Some(read) = self.pages.get_mut(&page) else {
                 return;
             };
@@ -2252,10 +2448,12 @@ impl Walker {
                     fill: Some(_),
                     stroke: unstroked @ None,
                     corner_radius: filled_radius,
+                    rotation: filled_rotation,
                     ..
                 }) = read.graphics.last_mut()
                 && *before + 1 == order
                 && *filled_kind == kind
+                && close(*filled_rotation, rotation)
                 && close(filled.x, rect.x)
                 && close(filled.y, rect.y)
                 && close(filled.w, rect.w)
@@ -2274,13 +2472,19 @@ impl Walker {
                 corner_radius,
                 reversed,
                 placeholder,
+                rotation,
             });
             return;
         }
 
         // Everything else is drawn by typst-render into a picture.
         let why = match (&shape.geometry, scale, fill, stroke) {
-            (_, None, ..) => "is rotated or skewed".to_string(),
+            (_, None, ..) => {
+                format!(
+                    "is drawn rotated or skewed and can't be turned in the deck ({})",
+                    self.why_unturned()
+                )
+            }
             (_, _, Err(why), _) | (_, _, _, Err(why)) => format!("has {why}"),
             (Geometry::Line(_), ..) => "is a rising line".to_string(),
             (Geometry::Curve(_), ..) => "is a curve".to_string(),
@@ -2436,6 +2640,7 @@ impl Walker {
                     size.y.to_pt() * scale,
                 );
                 let placeholder = self.open_placeholder();
+                let (rect, rotation) = self.turned(rect);
                 if let Some(read) = self.pages.get_mut(&page) {
                     read.graphics.push(Graphic::Picture {
                         order,
@@ -2443,22 +2648,26 @@ impl Walker {
                         ext,
                         bytes,
                         placeholder,
+                        rotation,
                     });
                 }
             }
             (scale, _) => {
                 let what = match (scale, image.kind()) {
-                    (None, _) => "a rotated or skewed image",
-                    (_, ImageKind::Svg(_)) => "an SVG image",
-                    (_, ImageKind::Pdf(_)) => "a PDF image",
-                    _ => "an image in a format PowerPoint doesn't read",
+                    (None, _) => format!(
+                        "an image drawn rotated or skewed that can't be turned in the deck ({})",
+                        self.why_unturned()
+                    ),
+                    (_, ImageKind::Svg(_)) => "an SVG image".into(),
+                    (_, ImageKind::Pdf(_)) => "a PDF image".into(),
+                    _ => "an image in a format PowerPoint doesn't read".into(),
                 };
                 let item = FrameItem::Image(
                     image.clone(),
                     size,
                     typst::syntax::Span::detached(),
                 );
-                self.rasterize(order, &item, pos, ts, rect, what);
+                self.rasterize(order, &item, pos, ts, rect, &what);
             }
         }
     }
@@ -2483,9 +2692,11 @@ impl Walker {
         else {
             return;
         };
+        // Laid out upright in a turned group, it is not where the slide is:
+        // all of it is drawn, turned in the deck.
+        let slide = if self.turn.is_some() { bbox.normalized() } else { slide };
         // None of it shows: nothing to draw.
-        let Some(visible) = raster::visible(bbox, slide, self.clips.last().copied())
-        else {
+        let Some(visible) = raster::visible(bbox, slide, self.clip()) else {
             return;
         };
         let drawn = raster::resolution(
@@ -2498,7 +2709,7 @@ impl Walker {
             raster::render(item, pos, ts, visible, ppp)
                 .map(|png| png.map(|png| (png, ppp)))
         });
-        let bbox = visible;
+        let (bbox, rotation) = self.turned(visible);
         match drawn {
             Ok(Some((png, ppp))) => {
                 let dpi = if ppp < self.pixel_per_pt {
@@ -2521,6 +2732,7 @@ impl Walker {
                         ext: "png",
                         bytes: png,
                         placeholder,
+                        rotation,
                     });
                 }
             }
@@ -2601,6 +2813,7 @@ impl Walker {
             list: Option<usize>,
             list_root: Option<usize>,
             text_box: Option<usize>,
+            turn: Option<Turn>,
             order: usize,
             lines: Vec<Line>,
             text: String,
@@ -2625,6 +2838,7 @@ impl Walker {
                 list: first.list,
                 list_root: first.list_root,
                 text_box: first.text_box,
+                turn: first.turn,
                 order: runs.iter().map(|r| r.order).max().unwrap_or(0),
                 lines,
                 text,
@@ -2674,6 +2888,7 @@ impl Walker {
             let text = drafts[i].text.trim();
             let symbol = (1..=2).contains(&text.chars().count())
                 && !text.chars().any(char::is_alphanumeric)
+                && drafts[i].turn == drafts[parent].turn
                 && starts_first_line(&drafts[i].lines, &drafts[parent].lines);
             if (is_label(&drafts[i]) || symbol) && marker_of[parent].is_none() {
                 marker_of[parent] = Some(i);
@@ -2820,6 +3035,7 @@ impl Walker {
                 placeholder: draft.placeholder.map(|p| self.placeholders[p].name.clone()),
                 table_cell: table_cell.map(|(index, c, _)| (index, c)),
                 text_box: draft.text_box.and_then(|b| box_index.get(&b).copied()),
+                turn: draft.turn,
             };
             if let Some(read) = self.pages.get_mut(&draft.page) {
                 read.paragraphs.push(para);
@@ -3719,6 +3935,7 @@ mod tests {
             cell: None,
             underline: None,
             strike: None,
+            turn: None,
             y,
             run: Run {
                 text: text.into(),
@@ -3911,5 +4128,57 @@ mod tests {
         assert!(!upright(Transform::scale(Ratio::one(), Ratio::new(-0.5))));
         assert!(!upright(Transform::scale(Ratio::zero(), Ratio::one())));
         assert!(!upright(Transform::skew(Angle::deg(10.0), Angle::zero())));
+    }
+
+    #[test]
+    fn turns_are_rotations_and_even_scales() {
+        use typst::layout::Ratio;
+        let deg = |t: Transform| {
+            similarity(t).map(|(a, s)| (a.to_deg().round(), (s * 1e9).round() / 1e9))
+        };
+        assert_eq!(deg(Transform::rotate(Angle::deg(30.0))), Some((30.0, 1.0)));
+        let turned_and_grown = Transform::translate(Abs::pt(10.0), Abs::pt(20.0))
+            .pre_concat(Transform::rotate(Angle::deg(-45.0)))
+            .pre_concat(Transform::scale(Ratio::new(2.0), Ratio::new(2.0)));
+        let (angle, scale) = similarity(turned_and_grown).unwrap();
+        assert!((angle.to_deg() + 45.0).abs() < 1e-9 && (scale - 2.0).abs() < 1e-9);
+        // Reflected both ways is half a turn; one way, a reflection.
+        assert_eq!(
+            deg(Transform::scale(Ratio::new(-1.0), Ratio::new(-1.0))),
+            Some((180.0, 1.0))
+        );
+        assert_eq!(deg(Transform::scale(Ratio::new(-1.0), Ratio::one())), None);
+        assert_eq!(deg(Transform::scale(Ratio::new(2.0), Ratio::one())), None);
+        assert_eq!(deg(Transform::skew(Angle::deg(10.0), Angle::zero())), None);
+        assert_eq!(deg(Transform::scale(Ratio::zero(), Ratio::zero())), None);
+    }
+
+    #[test]
+    fn a_turn_places_upright_boxes_about_their_centres() {
+        let close = |a: Rect, b: Rect| {
+            [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)]
+                .iter()
+                .all(|(p, q)| (p - q).abs() < 1e-9)
+        };
+        let at = Point::new(Abs::pt(100.0), Abs::pt(50.0));
+        let quarter = Turn::then(None, Angle::deg(90.0), at);
+        assert!((quarter.degrees() - 90.0).abs() < 1e-9);
+        // Centred on the turn's point: it stays, turned about its centre.
+        let centred = Rect::new(90.0, 40.0, 20.0, 20.0);
+        assert!(close(quarter.place(centred), centred));
+        // Elsewhere: its centre goes round the point, a quarter clockwise
+        // (y grows down the page).
+        let off = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let placed = quarter.place(off);
+        assert!(close(placed, Rect::new(140.0, -50.0, 10.0, 10.0)), "{placed:?}");
+        // The box around it turned is as big, turned a quarter.
+        let wide = Rect::new(80.0, 45.0, 40.0, 10.0);
+        assert!(close(quarter.bounds(wide), Rect::new(95.0, 30.0, 10.0, 40.0)));
+        // A turn inside another adds to it.
+        let both = Turn::then(Some(quarter), Angle::deg(30.0), at);
+        assert!((both.degrees() - 120.0).abs() < 1e-9);
+        let back = Turn::then(Some(quarter), Angle::deg(-90.0), at);
+        assert!(back.degrees().abs() < 1e-9);
+        assert!(close(back.place(off), off));
     }
 }
