@@ -379,7 +379,9 @@ impl Assets {
 
     fn item(&mut self, graphic: Graphic, report: &mut SlideReport) -> DeckItem {
         match graphic {
-            Graphic::Shape { rect, kind, fill, stroke, corner_radius, .. } => {
+            Graphic::Shape {
+                rect, kind, fill, stroke, corner_radius, reversed, ..
+            } => {
                 report.shapes += 1;
                 DeckItem::Shape {
                     bounds: model_rect(rect),
@@ -395,6 +397,7 @@ impl Assets {
                     }),
                     fill: fill.map(|color| Fill { color: Some(color) }),
                     corner_radius_pt: corner_radius,
+                    reversed,
                     paragraphs: vec![],
                     text_style: None,
                 }

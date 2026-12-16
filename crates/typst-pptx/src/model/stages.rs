@@ -840,6 +840,11 @@ pub enum DeckItem {
         /// Corner radius in points for rounded rectangles; `None` for square corners.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corner_radius_pt: Option<f64>,
+        /// A line drawn from its box's bottom-right corner to its top-left
+        /// (`a:xfrm/@flipH` and `@flipV`), where its dashes start; `false`
+        /// draws it from the top-left.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reversed: bool,
         /// Text inside the shape; empty for a text-less shape.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paragraphs: Vec<Paragraph>,

@@ -535,6 +535,7 @@ mod tests {
             stroke: None,
             fill: None,
             corner_radius_pt: None,
+            reversed: false,
             paragraphs: vec![],
             text_style: None,
         };

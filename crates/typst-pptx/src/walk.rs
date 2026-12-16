@@ -345,6 +345,8 @@ pub(crate) enum Graphic {
         fill: Option<Rgb>,
         stroke: Option<Outline>,
         corner_radius: Option<f64>,
+        /// A line drawn from its box's bottom-right to its top-left.
+        reversed: bool,
         placeholder: Option<String>,
     },
     Picture {
@@ -787,6 +789,7 @@ impl Walker {
                     fill: Some(rgb),
                     stroke: None,
                     corner_radius: None,
+                    reversed: false,
                     placeholder: None,
                 }),
                 _ => read.issues.push(Issue::new(
@@ -2183,18 +2186,27 @@ impl Walker {
                             size.y.to_pt() * scale,
                         )
                         .normalized();
-                        Some((rect, ShapeKind::Rect, *fill, stroke.clone(), None))
+                        Some((rect, ShapeKind::Rect, *fill, stroke.clone(), None, false))
                     }
                     Geometry::Line(end) => {
-                        let (dx, dy) = (end.x.to_pt() * scale, end.y.to_pt() * scale);
+                        // Lengths a line drawn at a right angle (180°, say)
+                        // is off by in floating point are none.
+                        let length = |l: typst::layout::Abs| {
+                            let l = l.to_pt() * scale;
+                            if l.abs() < 1e-6 { 0.0 } else { l }
+                        };
+                        let (dx, dy) = (length(end.x), length(end.y));
                         // OOXML draws a line from the top-left to the
-                        // bottom-right of its box; a rising line needs a
-                        // flip the model doesn't have.
+                        // bottom-right of its box, or, flipped both ways,
+                        // back; a rising line needs a flip one way, which
+                        // the model doesn't have. Which way it runs is
+                        // where its dashes start.
                         (dx * dy >= 0.0).then(|| {
                             let rect =
                                 Rect::new(origin.x.to_pt(), origin.y.to_pt(), dx, dy)
                                     .normalized();
-                            (rect, ShapeKind::Line, None, stroke.clone(), None)
+                            let reversed = dx < 0.0 || dy < 0.0;
+                            (rect, ShapeKind::Line, None, stroke.clone(), None, reversed)
                         })
                     }
                     Geometry::Curve(curve) => style::ellipse_size(curve)
@@ -2211,14 +2223,14 @@ impl Walker {
                                 w * scale,
                                 h * scale,
                             );
-                            (rect, kind, *fill, stroke.clone(), radius)
+                            (rect, kind, *fill, stroke.clone(), radius, false)
                         }),
                 }
             }
             _ => None,
         };
         let page = self.page;
-        if let Some((rect, kind, fill, stroke, corner_radius)) = native {
+        if let Some((rect, kind, fill, stroke, corner_radius, reversed)) = native {
             if fill.is_none() && stroke.is_none() {
                 return;
             }
@@ -2259,6 +2271,7 @@ impl Walker {
                 fill,
                 stroke,
                 corner_radius,
+                reversed,
                 placeholder,
             });
             return;

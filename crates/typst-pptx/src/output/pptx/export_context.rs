@@ -494,6 +494,7 @@ fn item_from_model(
             stroke,
             fill,
             corner_radius_pt,
+            reversed,
             paragraphs,
             text_style,
         } => Ok(Item::Shape(Shape {
@@ -502,6 +503,7 @@ fn item_from_model(
             stroke: stroke.clone(),
             fill: *fill,
             corner_radius_pt: *corner_radius_pt,
+            reversed: *reversed,
             paragraphs: (!paragraphs.is_empty())
                 .then(|| paragraphs.iter().map(Paragraph::from).collect()),
             text_style: *text_style,

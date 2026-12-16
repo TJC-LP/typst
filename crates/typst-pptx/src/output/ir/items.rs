@@ -86,6 +86,8 @@ pub struct Shape {
     pub fill: Option<Fill>,
     /// Corner radius for roundRect shapes (in points)
     pub corner_radius_pt: Option<f64>,
+    /// A line drawn from the frame's bottom-right to its top-left.
+    pub reversed: bool,
     /// Text content inside the shape (for shapes with text)
     pub paragraphs: Option<Vec<Paragraph>>,
     /// Text styling options for shape text

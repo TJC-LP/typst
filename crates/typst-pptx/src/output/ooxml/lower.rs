@@ -1093,15 +1093,22 @@ pub fn lower_shape(
         },
     );
 
+    // A line flipped both ways runs from the frame's bottom-right corner
+    // to its top-left, and its dashes start there.
+    let xfrm = a::xfrm(
+        pt_to_emu(shape.frame.x_pt),
+        pt_to_emu(shape.frame.y_pt),
+        pt_to_emu(shape.frame.w_pt),
+        pt_to_emu(shape.frame.h_pt),
+    );
+    let xfrm = if shape.reversed {
+        xfrm.with_attr("flipH", "1").with_attr("flipV", "1")
+    } else {
+        xfrm
+    };
+
     // Build shape properties
-    let mut sp_pr = p::sp_pr()
-        .with_child(a::xfrm(
-            pt_to_emu(shape.frame.x_pt),
-            pt_to_emu(shape.frame.y_pt),
-            pt_to_emu(shape.frame.w_pt),
-            pt_to_emu(shape.frame.h_pt),
-        ))
-        .with_child(prst_geom);
+    let mut sp_pr = p::sp_pr().with_child(xfrm).with_child(prst_geom);
 
     // Add fill
     if let Some(fill) = &shape.fill
@@ -2727,6 +2734,7 @@ mod tests {
             }),
             fill: Some(Fill { color: Some(Rgb { r: 255, g: 255, b: 0 }) }),
             corner_radius_pt: None,
+            reversed: false,
             paragraphs: None,
             text_style: None,
         };
@@ -2757,6 +2765,7 @@ mod tests {
                 }),
                 fill: None,
                 corner_radius_pt: None,
+                reversed: false,
                 paragraphs: None,
                 text_style: None,
             };
@@ -2782,6 +2791,37 @@ mod tests {
             ),
             "{xml}"
         );
+    }
+
+    #[test]
+    fn lower_shape_flips_a_reversed_line() {
+        let lower = |reversed: bool| {
+            let shape = Shape {
+                frame: Frame { x_pt: 10.0, y_pt: 20.0, w_pt: 100.0, h_pt: 50.0 },
+                kind: ShapeKind::Line,
+                stroke: Some(Stroke {
+                    width_pt: 2.0,
+                    color: Some(Rgb { r: 0, g: 0, b: 0 }),
+                    dash: Some(LineDash::Preset(PresetDash::Dash)),
+                    cap: Some(LineCap::Flat),
+                }),
+                fill: None,
+                corner_radius_pt: None,
+                reversed,
+                paragraphs: None,
+                text_style: None,
+            };
+            let mut ids = ShapeIdAllocator::new();
+            let mut rels = RelationshipManager::new();
+            serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels))
+        };
+        let xml = lower(true);
+        assert!(
+            xml.contains(r#"<a:xfrm flipH="1" flipV="1"><a:off x="127000" y="254000"/>"#),
+            "{xml}"
+        );
+        let xml = lower(false);
+        assert!(xml.contains(r#"<a:xfrm><a:off x="127000" y="254000"/>"#), "{xml}");
     }
 
     #[test]
@@ -2812,6 +2852,7 @@ mod tests {
                 stroke: None,
                 fill: None,
                 corner_radius_pt: None,
+                reversed: false,
                 paragraphs: None,
                 text_style: None,
             };
