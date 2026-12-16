@@ -835,8 +835,10 @@ struct Walker {
     placeholders: Vec<FoundPlaceholder>,
     lists: Vec<FoundList>,
     pages: BTreeMap<usize, PageRead>,
-    /// Clip rectangles of the groups being walked.
-    clips: Vec<Rect>,
+    /// Clip rectangles of the groups being walked, each with the turn of
+    /// the turned groups it was open in (it is where the walk laid things
+    /// out under that turn).
+    clips: Vec<(Rect, Option<Turn>)>,
     /// Issues reported once per element (or scope) so far.
     reported: BTreeSet<(IssueKind, u128)>,
     last_text: Option<LastText>,
@@ -857,10 +859,8 @@ struct Walker {
     groups: Vec<OpenGroup>,
     group_ids: usize,
     /// The turn of the turned groups being walked, laid out upright (see
-    /// [`Turn`]), and how many of `clips` were open outside them (theirs
-    /// are where the page has them, not where the walk lays things out).
+    /// [`Turn`]).
     turn: Option<Turn>,
-    turn_clips: usize,
     /// Why a group being walked is drawn rotated, skewed or reflected and
     /// its content is not laid out upright, if it is.
     unturned: Option<&'static str>,
@@ -947,7 +947,7 @@ impl Walker {
                         .pre_concat(group.transform);
                     // A group typst turned: laid out upright, centred where
                     // typst drew it, and turned back in the deck.
-                    let outer = (self.turn, self.turn_clips, self.unturned);
+                    let outer = (self.turn, self.unturned);
                     if !upright(ts) {
                         match self.turnable(group, ts) {
                             Ok((angle, scale)) => {
@@ -957,7 +957,6 @@ impl Walker {
                                 );
                                 let centre = half.transform(ts);
                                 self.turn = Some(Turn::then(self.turn, angle, centre));
-                                self.turn_clips = self.clips.len();
                                 let s = typst::layout::Ratio::new(scale);
                                 ts = Transform::translate(
                                     centre.x - half.x * scale,
@@ -1012,7 +1011,7 @@ impl Walker {
                                 )
                             })
                             .unwrap_or(rect);
-                        self.clips.push(clip);
+                        self.clips.push((clip, self.turn));
                     }
                     self.group_ids += 1;
                     let baseline = (group.frame.kind().is_soft()
@@ -1038,7 +1037,7 @@ impl Walker {
                     if let Some(scope) = scope {
                         self.close_scope(scope);
                     }
-                    (self.turn, self.turn_clips, self.unturned) = outer;
+                    (self.turn, self.unturned) = outer;
                 }
                 // Template art the deck has from its template.
                 FrameItem::Text(_) | FrameItem::Shape(..) | FrameItem::Image(..)
@@ -2041,6 +2040,12 @@ impl Walker {
         if let Some(why) = unturnable(group.frame.items().as_slice()) {
             return Err(why);
         }
+        // Cut by a clip around it, it stays a picture cut as typst cuts it.
+        let size = group.frame.size();
+        let frame = Rect::new(0.0, 0.0, size.x.to_pt(), size.y.to_pt());
+        if self.clipped(transformed_rect(frame, ts)) {
+            return Err("it is in a clipped frame");
+        }
         Ok(turn)
     }
 
@@ -2062,13 +2067,32 @@ impl Walker {
     /// The clip of the group being walked, where the walk lays things out
     /// (none for one outside a turned group being walked).
     fn clip(&self) -> Option<Rect> {
-        self.clips[self.turn_clips..].last().copied()
+        self.clips
+            .last()
+            .filter(|(_, turn)| *turn == self.turn)
+            .map(|&(clip, _)| clip)
+    }
+
+    /// Whether the clip of the group being walked cuts `rect`, laid out
+    /// where the walk lays things out. A clip open outside the turned
+    /// groups being walked is where the page (or an outer turned group)
+    /// has it: `rect` is turned there first.
+    fn clipped(&self, rect: Rect) -> bool {
+        let Some(&(clip, at)) = self.clips.last() else {
+            return false;
+        };
+        let rect = if at == self.turn {
+            rect
+        } else {
+            let from = self.turn.map_or(Transform::identity(), |t| t.0);
+            let back = at.and_then(|t| t.0.invert()).unwrap_or(Transform::identity());
+            transformed_rect(rect, back.pre_concat(from))
+        };
+        !clip.contains(rect, 0.5)
     }
 
     fn check_clip(&mut self, rect: Rect, what: &str) {
-        if let Some(clip) = self.clip()
-            && !clip.contains(rect, 0.5)
-        {
+        if self.clipped(rect) {
             self.issue(
                 IssueKind::Clip,
                 format!(

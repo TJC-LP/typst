@@ -67,3 +67,21 @@
 #place(dx: 40pt, dy: 470pt, skew(ax: 20deg, rect(width: 90pt, height: 40pt, fill: orange)))
 #place(dx: 200pt, dy: 480pt, scale(x: -100%)[Mirrored])
 #place(dx: 340pt, dy: 460pt, table(columns: 2, [A], rotate(10deg)[B], [C], [D]))
+
+#pagebreak()
+#place(dx: 40pt, dy: 24pt, text(size: 24pt)[Turned in clipped boxes])
+
+// Turned past the edges of a clipped box: cut where typst cuts it.
+#place(dx: 100pt, dy: 100pt, box(clip: true, width: 100pt, height: 60pt, fill: yellow,
+  rotate(30deg, rect(width: 200pt, height: 40pt, fill: ink))))
+#place(dx: 400pt, dy: 100pt, box(clip: true, width: 100pt, height: 30pt, fill: yellow,
+  rotate(20deg)[Words run long past the box]))
+
+// Turned inside a clipped box: turned in the deck.
+#place(dx: 100pt, dy: 300pt, box(clip: true, width: 160pt, height: 120pt, fill: yellow,
+  pad(30pt, rotate(20deg, rect(width: 100pt, height: 40pt, fill: green)))))
+
+// A turned frame inside its box that draws past it.
+#place(dx: 400pt, dy: 300pt, box(clip: true, width: 120pt, height: 120pt, fill: yellow,
+  pad(50pt, rotate(30deg, box(width: 20pt, height: 20pt,
+    place(rect(width: 200pt, height: 10pt, fill: red)))))))

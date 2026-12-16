@@ -428,7 +428,7 @@ fn rotated_content_is_turned_in_the_deck() {
         .report
         .issues
         .iter()
-        .filter(|i| i.message.contains("can't be turned"))
+        .filter(|i| i.slide == 1 && i.message.contains("can't be turned"))
         .map(|i| i.message.as_str())
         .collect();
     assert_eq!(unturned.len(), 3, "{unturned:?}");
@@ -443,4 +443,55 @@ fn rotated_content_is_turned_in_the_deck() {
             .any(|m| m.contains("Mirrored") && m.contains("reflected"))
     );
     assert!(unturned.iter().any(|m| m.contains("a shape") && m.contains("skewed")));
+}
+
+#[test]
+fn turned_content_cut_by_a_clip_stays_cut() {
+    let deck = deck_fixture("flow/see_through_and_turned.typ");
+    let slide = deck.slide(2);
+    let rot = |xml: &str| xml.contains(r#"<a:xfrm rot=""#);
+    let on_slide_2 = |i: &&typst_pptx::Issue| i.slide == 2;
+
+    // A bar turned past the edges of its clipped box: a picture cut to
+    // the box, as typst cuts it, not the whole bar turned.
+    let bar = shapes(&slide)
+        .into_iter()
+        .find(|sp| sp.contains(r#"<a:srgbClr val="1F4E79"/>"#) && rot(sp));
+    assert!(bar.is_none(), "{slide}");
+    let pictures = elements(&slide, "p:pic");
+    let cut = pictures
+        .iter()
+        .map(|p| frame_pt(p))
+        .find(|&(x, y, w, h)| x >= 99.5 && y >= 99.5 && x + w <= 200.5 && y + h <= 160.5);
+    assert!(cut.is_some(), "{pictures:?}");
+
+    // Turned text running past its clipped box keeps today's warning.
+    let issues: Vec<_> = deck.report.issues.iter().filter(on_slide_2).collect();
+    assert!(
+        issues.iter().any(|i| {
+            i.message.contains("clipped frame") && i.message.contains("Words run")
+        }),
+        "{issues:?}"
+    );
+
+    // A turned rectangle inside its clipped box is turned in the deck.
+    let inside = shapes(&slide)
+        .into_iter()
+        .find(|sp| sp.contains(r#"<a:srgbClr val="548235"/>"#))
+        .expect("the turned rectangle inside the box");
+    assert!(rot(&inside), "{inside}");
+
+    // A turned frame that fits its clipped box but draws past it: turned,
+    // and the clip it ignores is reported.
+    let spill = shapes(&slide)
+        .into_iter()
+        .find(|sp| sp.contains(r#"<a:srgbClr val="C00000"/>"#))
+        .expect("the spilling bar");
+    assert!(rot(&spill), "{spill}");
+    assert!(
+        issues
+            .iter()
+            .any(|i| { i.message.contains("a shape reaches outside a clipped frame") }),
+        "{issues:?}"
+    );
 }
