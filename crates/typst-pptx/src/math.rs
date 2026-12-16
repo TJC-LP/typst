@@ -49,6 +49,10 @@ pub struct Omml {
     /// Whether all of it is fractions stacked in a line, whose parts typst
     /// sets smaller than the equation (as scripts).
     pub stacked: bool,
+    /// For stacked fractions: how many sizes smaller than the equation
+    /// typst sets its largest text, one for a fraction's parts (scripts),
+    /// two for a fraction's in a fraction's (scripts of scripts).
+    pub depth: usize,
     /// The characters `PowerPoint` draws for it, in its order: its text,
     /// delimiters, operators and accents, without what it draws as lines
     /// (a fraction's bar, a radical's overline).
@@ -93,6 +97,7 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
         && nodes
             .iter()
             .all(|node| matches!(node, Node::Frac { small: true, .. } | Node::Align));
+    let depth = if stacked { shallowest(&nodes).unwrap_or(0).min(2) } else { 0 };
     let mut drawn = String::new();
     for node in &nodes {
         node.drawn(&mut drawn);
@@ -103,6 +108,7 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
         on_baseline,
         breaks,
         stacked,
+        depth,
         drawn,
     })
 }
@@ -767,6 +773,13 @@ fn spaces(nodes: Vec<Node>) -> Vec<Node> {
     out
 }
 
+/// How many sizes smaller than the row typst sets the largest text in
+/// `nodes`: a stacked fraction's parts one smaller, a script one smaller
+/// than its base. `None` without text.
+fn shallowest(nodes: &[Node]) -> Option<usize> {
+    nodes.iter().filter_map(Node::shallowest).min()
+}
+
 /// A medium mathematical space: typst's 4/18 em around a binary operator.
 const MEDIUM: char = '\u{205F}';
 /// A four-per-em space: about typst's 5/18 em around a relation.
@@ -965,6 +978,52 @@ impl Node {
                 Self::Nary { chr, sub, sup, under, body: spaced_operators(body) }
             }
             node => node,
+        }
+    }
+
+    /// How many sizes smaller than its row typst sets the node's largest
+    /// text (see [`shallowest`]).
+    fn shallowest(&self) -> Option<usize> {
+        let smaller =
+            |nodes: Option<&Vec<Node>>| nodes.and_then(|n| shallowest(n)).map(|d| d + 1);
+        match self {
+            Self::Run { .. } | Self::Op { .. } | Self::Nary { .. } => Some(0),
+            Self::Align | Self::Space => None,
+            Self::Frac { num, den, small, .. } => {
+                let parts = shallowest(num).into_iter().chain(shallowest(den)).min()?;
+                Some(parts + usize::from(*small))
+            }
+            Self::Scripts { base, sub, sup } => shallowest(base)
+                .into_iter()
+                .chain(smaller(sub.as_ref()))
+                .chain(smaller(sup.as_ref()))
+                .min(),
+            Self::Limits { base, below, above } => shallowest(base)
+                .into_iter()
+                .chain(smaller(below.as_ref()))
+                .chain(smaller(above.as_ref()))
+                .min(),
+            Self::Pre { base, sub, sup } => shallowest(base)
+                .into_iter()
+                .chain(smaller(Some(sub)))
+                .chain(smaller(Some(sup)))
+                .min(),
+            Self::Rad { body, .. }
+            | Self::Acc { base: body, .. }
+            | Self::Bar { base: body, .. }
+            | Self::GroupChr { base: body, .. }
+            | Self::Cancel { base: body, .. } => shallowest(body),
+            Self::Delim { open, close, body } => {
+                if open.is_empty() && close.is_empty() {
+                    shallowest(body)
+                } else {
+                    Some(0)
+                }
+            }
+            Self::Matrix(rows) => {
+                rows.iter().flatten().filter_map(|cell| shallowest(cell)).min()
+            }
+            Self::EqArr(rows) => rows.iter().filter_map(|row| shallowest(row)).min(),
         }
     }
 

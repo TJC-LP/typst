@@ -888,6 +888,10 @@ fn a_fraction_in_a_line_takes_the_text_s_size() {
         "$x^2$ here",
         "$sum_i x$ here",
         "$display(1/2)$ here",
+        "$(1/2)/(3/4)$ of the total",
+        "- $(1/2)/(3/4)$ of the total",
+        "#table(columns: 2, [$(a/b)/(c/d)$], [x])",
+        "$1/(1/2)$ of the total",
     ] {
         let deck = self::deck(body);
         let math = equation(&deck);
@@ -904,6 +908,8 @@ fn a_fraction_in_a_line_takes_the_text_s_size() {
         "- $1/2$ of the total",
         "#table(columns: 2, [$1/2$], [x])",
         "$1/2$ #text(size: 12pt)[small after]",
+        "$(1/2)/(3/4)$",
+        "- $(1/2)/(3/4)$ of the total",
     ] {
         let source =
             format!("#show math.equation: set text(font: \"Libertinus Serif\")\n{body}");

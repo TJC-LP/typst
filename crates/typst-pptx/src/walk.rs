@@ -1729,17 +1729,21 @@ impl Walker {
                 }
             }
         }
-        // How much smaller its font sets a script: its math table's, or
-        // typst's default for a font without one.
-        let script_scale = texts
+        // How much smaller its font sets a script, and a script's script:
+        // its math table's, or typst's default for a font without one.
+        let (script_scale, script_script_scale) = texts
             .iter()
             .find_map(|t| match &t.3.0 {
                 FrameItem::Text(item) => {
-                    Some(f64::from(item.font.math().script_percent_scale_down) / 100.0)
+                    let math = item.font.math();
+                    Some((
+                        f64::from(math.script_percent_scale_down) / 100.0,
+                        f64::from(math.script_script_percent_scale_down) / 100.0,
+                    ))
                 }
                 _ => None,
             })
-            .unwrap_or(0.0);
+            .unwrap_or((0.0, 0.0));
         let items: Vec<Drawn> = texts
             .into_iter()
             .map(|t| t.3)
@@ -1814,21 +1818,25 @@ impl Walker {
 
         // Its size: its glyphs' largest; for an equation in a line whose
         // text is all stacked (a fraction), the text's before it, or with
-        // none, its parts' size scaled up from a script's as its font
-        // scales one down.
+        // none, its largest parts' size scaled up from a script's (or, in a
+        // fraction in a fraction, a script's script's) as its font scales
+        // one down.
         let largest = glyphs.iter().map(|r| r.run.style.size).fold(0.0, f64::max);
         let before = self.runs[..from]
             .iter()
             .rev()
             .find(|r| r.scope == first.scope && r.page == page && !r.run.math)
             .map(|r| r.run.style.size);
+        let scale = match omml.depth {
+            0 => 1.0,
+            1 => script_scale,
+            _ => script_script_scale,
+        };
         let mut size = largest;
         if !block && !omml.on_baseline {
             match before {
                 Some(before) => size = size.max(before),
-                None if omml.stacked && script_scale > 0.0 => {
-                    size = largest / script_scale
-                }
+                None if omml.stacked && scale > 0.0 => size = largest / scale,
                 None => {}
             }
         }
