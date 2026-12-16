@@ -8,6 +8,7 @@
 #let green = rgb("#548235")
 #let red = rgb("#C00000")
 #let purple = rgb("#7030A0")
+#let orange = rgb("#C55A11")
 
 #place(dx: 40pt, dy: 24pt, text(size: 24pt)[Dots, caps and direction])
 
@@ -21,6 +22,7 @@
   ([square dashes], ink, 3pt, "square", (6pt, 9pt)),
   ([flat dashes], ink, 3pt, "butt", (6pt, 9pt)),
   ([round dash-dot], purple, 2pt, "round", (8pt, 6pt, 0pt, 6pt)),
+  ([dash, overlapping dot], orange, 2pt, "round", (8pt, 6pt, 0pt, 1pt)),
 )
 
 #for (i, (label, paint, thickness, cap, dash)) in capped.enumerate() {

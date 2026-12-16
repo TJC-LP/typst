@@ -204,28 +204,37 @@ fn dots_caps_and_direction_keep_typsts_dashes() {
             .collect::<Vec<_>>()
             .join(" ")
     };
+    let look = |sp: &str| -> String {
+        if !sp.contains("<a:prstDash") && !sp.contains("<a:custDash") {
+            return "solid".to_string();
+        }
+        format!("{} {}", attr(sp, "cap"), dash(sp))
+    };
 
-    // Round dots, a width long, the rest of the pattern the gap (none for
-    // dots as far apart as they are wide, nor for "dotted" with round
-    // caps, which typst draws solid); and round- and square-capped dashes
-    // a width longer than typst's dash, flat ones as they are.
+    // Round dots, a width long, the rest of the pattern the gap; dots as
+    // far apart as they are wide, and "dotted" with round caps, have no
+    // gap left, so they are solid. Round-capped dashes are a width longer
+    // than typst's dash, square- and flat-capped ones as they are. A dot
+    // whose caps overlap the next dash joins it.
     let capped: Vec<String> = in_color("548235")
         .into_iter()
         .chain(in_color("1F4E79"))
         .chain(in_color("7030A0").into_iter().take(1))
-        .map(|sp| format!("{} {}", attr(sp, "cap"), dash(sp)))
+        .chain(in_color("C55A11"))
+        .map(|sp| look(sp))
         .collect();
     assert_eq!(
         capped,
         [
             "rnd sysDot",
             "rnd 100000/200000",
-            "rnd 100000/1",
-            "rnd 166667/1",
+            "solid",
+            "solid",
             "rnd 300000/200000",
-            "sq 300000/200000",
+            "sq 200000/300000",
             "flat 200000/300000",
             "rnd 500000/200000 100000/200000",
+            "rnd 550000/200000",
         ],
         "{slide}"
     );

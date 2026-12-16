@@ -506,10 +506,19 @@ const PRESET_TOLERANCE: f64 = 0.15;
 ///
 /// A round or square cap reaches half the line's width past each end of a
 /// typst dash, into the gap after it and the one before, so a dash of no
-/// length is a dot as wide as the line. `PowerPoint` draws a dash's caps
-/// inside its length: each dash is written one width longer and each gap
-/// one width shorter, which keeps the pattern's length, and a gap the caps
-/// close is none.
+/// length is a dot as wide as the line. `PowerPoint` draws both kinds of
+/// cap inside a preset's lengths, and a round cap inside a custom dash's
+/// length, but a square cap past a custom dash's ends, as typst does. So
+/// presets are matched against the lengths as drawn, each dash one width
+/// longer and each gap one width shorter, and a round-capped custom
+/// pattern is written that way too, while a square-capped one keeps
+/// typst's lengths.
+///
+/// A gap the caps close joins the dashes around it into one, so no gap of
+/// almost no length is written for `PowerPoint` to draw as it likes; where
+/// that is every gap, the line is solid. A pattern whose last gap closes
+/// starts with the joined dash, so it runs that dash's first part ahead of
+/// typst's.
 pub fn line_dash(stroke: &FixedStroke) -> Option<(LineDash, LineCap)> {
     let dash = stroke.dash.as_ref()?;
     let width = stroke.thickness.to_pt();
@@ -525,34 +534,57 @@ pub fn line_dash(stroke: &FixedStroke) -> Option<(LineDash, LineCap)> {
     // Dash, gap, dash, gap ...: an odd-length pattern runs twice, so its
     // second round starts with a gap.
     let repeat = if array.len() % 2 == 1 { 2 } else { 1 };
-    let mut lengths: Vec<f64> = array
+    let lengths: Vec<DashStop> = array
         .iter()
         .cycle()
         .take(array.len() * repeat)
         .map(|l| l / width)
+        .collect::<Vec<_>>()
+        .chunks_exact(2)
+        .map(|pair| DashStop { dash: pair[0], space: pair[1] })
         .collect();
-    if cap != LineCap::Flat {
-        for pair in lengths.chunks_exact_mut(2) {
-            let caps = pair[1].min(1.0);
-            pair[0] += caps;
-            pair[1] -= caps;
-        }
-    }
+    let drawn: Vec<DashStop> = if cap == LineCap::Flat {
+        lengths.clone()
+    } else {
+        lengths
+            .iter()
+            .map(|stop| {
+                let caps = stop.space.min(1.0);
+                DashStop { dash: stop.dash + caps, space: stop.space - caps }
+            })
+            .collect()
+    };
+    let drawn = join_closed_gaps(&drawn)?;
     let preset = PRESET_DASHES.iter().find(|(preset, _)| {
-        preset.len() == lengths.len()
-            && preset
-                .iter()
-                .zip(&lengths)
-                .all(|(p, l)| (p - l).abs() <= PRESET_TOLERANCE * l)
+        preset.len() == drawn.len() * 2
+            && preset.chunks_exact(2).zip(&drawn).all(|(p, stop)| {
+                (p[0] - stop.dash).abs() <= PRESET_TOLERANCE * stop.dash
+                    && (p[1] - stop.space).abs() <= PRESET_TOLERANCE * stop.space
+            })
     });
     if let Some(&(_, preset)) = preset {
         return Some((LineDash::Preset(preset), cap));
     }
-    let stops = lengths
-        .chunks_exact(2)
-        .map(|pair| DashStop { dash: pair[0], space: pair[1] })
-        .collect();
+    let stops = if cap == LineCap::Square { join_closed_gaps(&lengths)? } else { drawn };
     Some((LineDash::Custom(stops), cap))
+}
+
+/// A dash pattern with each gap of no length dropped and the dashes on
+/// either side joined, a last gap's dash joining the first; `None` where
+/// no gap is left.
+fn join_closed_gaps(stops: &[DashStop]) -> Option<Vec<DashStop>> {
+    const NONE: f64 = 1e-6;
+    let mut joined: Vec<DashStop> = Vec::with_capacity(stops.len());
+    let mut dash = 0.0;
+    for stop in stops {
+        dash += stop.dash;
+        if stop.space > NONE {
+            joined.push(DashStop { dash, space: stop.space });
+            dash = 0.0;
+        }
+    }
+    joined.first_mut()?.dash += dash;
+    Some(joined)
 }
 
 #[cfg(test)]
@@ -661,18 +693,61 @@ mod tests {
         assert_eq!(capped(4.0, &[0.0, 8.0], Round), LineDash::Preset(PresetDash::SysDot));
         // 2 pt wide, 6 pt apart: a dot and two widths of gap.
         assert_eq!(capped(2.0, &[0.0, 6.0], Round), custom(&[(1.0, 2.0)]));
-        // Dots as far apart as they are wide touch: no gap left.
-        assert_eq!(capped(3.0, &[0.0, 3.0], Round), custom(&[(1.0, 0.0)]));
-        // Closer still, they overlap: the pattern keeps its length.
-        assert_eq!(capped(4.0, &[0.0, 2.0], Round), custom(&[(0.5, 0.0)]));
+    }
+
+    fn capped_line(
+        width: f64,
+        array: &[f64],
+        cap: typst::visualize::LineCap,
+    ) -> Option<LineDash> {
+        let mut stroke = stroke(width, array);
+        stroke.cap = cap;
+        line_dash(&stroke).map(|(dash, _)| dash)
     }
 
     #[test]
-    fn round_and_square_caps_lengthen_the_dashes() {
+    fn gaps_the_caps_close_join_the_dashes() {
+        use typst::visualize::LineCap::{Butt, Round, Square};
+        // Dots as far apart as they are wide touch, and closer still they
+        // overlap: no gap is left, so the line is solid.
+        assert_eq!(capped_line(3.0, &[0.0, 3.0], Round), None);
+        assert_eq!(capped_line(4.0, &[0.0, 2.0], Round), None);
+        // "dotted" with round caps 3 pt wide: 3 pt dots 2 pt apart, the
+        // caps overlapping.
+        assert_eq!(capped_line(3.0, &[3.0, 2.0], Round), None);
+        // Square caps close the gaps alike, and so does a gap of none.
+        assert_eq!(capped_line(3.0, &[3.0, 2.0], Square), None);
+        assert_eq!(capped_line(1.0, &[3.0, 0.0], Butt), None);
+        // A dot whose gap closes joins the dash after it.
+        assert_eq!(
+            capped_line(1.0, &[0.0, 0.5, 0.0, 3.0], Round),
+            Some(custom(&[(1.5, 2.0)]))
+        );
+        // The last gap's dash joins the first.
+        assert_eq!(
+            capped_line(2.0, &[8.0, 6.0, 0.0, 1.0], Round),
+            Some(custom(&[(5.5, 2.0)]))
+        );
+        // Square caps join the lengths as drawn to match a preset, and are
+        // otherwise drawn past typst's dashes, whose gaps stay open.
+        assert_eq!(
+            capped_line(1.0, &[1.0, 0.5, 0.5, 2.0], Square),
+            Some(LineDash::Preset(PresetDash::SysDash))
+        );
+        assert_eq!(
+            capped_line(1.0, &[2.0, 0.5, 2.0, 3.0], Square),
+            Some(custom(&[(2.0, 0.5), (2.0, 3.0)]))
+        );
+    }
+
+    #[test]
+    fn round_caps_lengthen_the_dashes() {
         use typst::visualize::LineCap::{Round, Square};
         // 6 pt dashes 9 pt apart, 3 pt wide: 9 pt drawn, 6 pt between.
+        // PowerPoint draws a round cap inside a custom dash and a square one
+        // past it, as typst does.
         assert_eq!(capped(3.0, &[6.0, 9.0], Round), custom(&[(3.0, 2.0)]));
-        assert_eq!(capped(3.0, &[6.0, 9.0], Square), custom(&[(3.0, 2.0)]));
+        assert_eq!(capped(3.0, &[6.0, 9.0], Square), custom(&[(2.0, 3.0)]));
         // "dotted" with round caps: dots a width long, two widths drawn,
         // and a 2 pt gap of which the caps take one width.
         assert_eq!(capped(1.0, &[1.0, 2.0], Round), custom(&[(2.0, 1.0)]));
@@ -681,10 +756,14 @@ mod tests {
             capped(2.0, &[8.0, 6.0, 0.0, 6.0], Round),
             custom(&[(5.0, 2.0), (1.0, 2.0)])
         );
-        // Presets match the lengths as drawn: 2 on, 2 off with round caps
-        // is 3 and 1, sysDash.
+        // Presets match the lengths as drawn: 2 on, 2 off with round or
+        // square caps is 3 and 1, sysDash.
         assert_eq!(
             capped(1.0, &[2.0, 2.0], Round),
+            LineDash::Preset(PresetDash::SysDash)
+        );
+        assert_eq!(
+            capped(1.0, &[2.0, 2.0], Square),
             LineDash::Preset(PresetDash::SysDash)
         );
         // Flat caps are drawn as they are.
