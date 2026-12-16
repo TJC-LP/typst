@@ -1567,33 +1567,132 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_gutters_stays_as_drawn() {
-        // A `PowerPoint` table has no gaps between its cells.
-        for gutter in ["column-gutter: 10pt", "row-gutter: 4pt", "gutter: 1em"] {
+    fn a_table_with_gutters_is_a_table_with_gap_tracks() {
+        // Each gap is a column or row of its own, as wide or tall as typst
+        // left it, with no fill and no lines.
+        for (gutter, columns, rows) in [
+            ("column-gutter: 10pt", vec![50.0, 10.0, 50.0], 2),
+            ("row-gutter: 4pt", vec![50.0, 50.0], 3),
+            ("gutter: 1em", vec![50.0, 11.0, 50.0], 3),
+        ] {
             let document = compile(&format!(
                 "#set page(width: 400pt, height: 300pt)\n\
-                 #table(columns: (50pt, 50pt), {gutter}, fill: red, [A], [B], [C], [D])\n"
+                 #table(columns: (50pt, 50pt), {gutter}, fill: rgb(\"#ff0000\"), [A], [B], [C], [D])\n"
             ));
             let pptx = pptx(&document, &PptxOptions::default()).unwrap();
-            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert_eq!(pptx.report.slides[0].tables, 1, "{gutter}");
+            assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
             let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
-            assert!(tables(&slide).is_empty() && slide.contains("<a:t>D</a:t>"));
-            assert!(
-                pptx.report
-                    .issues
-                    .iter()
-                    .any(|i| i.kind == IssueKind::Table
-                        && i.message.contains("has gutters"))
+            assert!(!slide.contains("<p:sp>"), "{slide}");
+            let table = &tables(&slide)[0];
+            assert_eq!(texts(table), "ABCD", "{gutter}");
+            let widths = tracks(table, "gridCol", "w");
+            assert_eq!(widths.len(), columns.len(), "{gutter}: {widths:?}");
+            for (w, c) in widths.iter().zip(&columns) {
+                assert!((w - c).abs() < 0.01, "{gutter}: {widths:?}");
+            }
+            let heights = tracks(table, "tr", "h");
+            assert_eq!(heights.len(), rows, "{gutter}: {heights:?}");
+            if rows == 3 {
+                let gap = if gutter.contains("1em") { 11.0 } else { 4.0 };
+                assert!((heights[1] - gap).abs() < 0.01, "{gutter}: {heights:?}");
+            }
+            // The cells' fills, none in the gaps; a gap's mark is 1 pt, so
+            // a row of gaps is as thin as typst drew it.
+            assert_eq!(table.matches(r#"<a:srgbClr val="FF0000"/>"#).count(), 4);
+            let gaps = columns.len() * rows - 4;
+            assert_eq!(
+                table.matches(r#"<a:endParaRPr lang="en-US" sz="100""#).count(),
+                gaps
+            );
+            assert_eq!(
+                table
+                    .matches(r#"<a:tcPr marL="0" marR="0" marT="0" marB="0">"#)
+                    .count(),
+                gaps,
+                "{table}"
             );
         }
-        // No gap: a table.
+        // No gap: no gap tracks.
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n#table(columns: 2, gutter: 0pt, [A], [B])\n",
         );
-        assert_eq!(
-            pptx(&document, &PptxOptions::default()).unwrap().report.slides[0].tables,
-            1
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(tracks(&tables(&slide)[0], "gridCol", "w").len(), 2);
+    }
+
+    #[test]
+    fn a_gap_takes_its_size_from_the_gutter_when_nothing_shows_it() {
+        // No fill and no strokes: the gutter set on the table says how wide
+        // the gap is, and the right-aligned text stays in its own column.
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: (60pt, 60pt), stroke: none, column-gutter: 2em, \
+             row-gutter: (3pt, 6pt), align: right, [A], [B], [C], [D], [E], [F])\n",
         );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        let widths = tracks(table, "gridCol", "w");
+        assert_eq!(widths.len(), 3, "{widths:?}");
+        assert!((widths[1] - 22.0).abs() < 0.01, "{widths:?}");
+        let heights = tracks(table, "tr", "h");
+        assert_eq!(heights.len(), 5, "{heights:?}");
+        assert!((heights[1] - 3.0).abs() < 0.01 && (heights[3] - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cells_span_the_gaps_between_their_columns_and_rows() {
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: (50pt, 50pt, 50pt), gutter: 6pt, stroke: 0.5pt + blue, \
+             table.cell(colspan: 2)[Wide], table.cell(rowspan: 2)[Tall], [A], [B], [C])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        assert_eq!(texts(table), "WideTallABC");
+        assert_eq!(tracks(table, "gridCol", "w").len(), 5);
+        assert_eq!(tracks(table, "tr", "h").len(), 5);
+        // The wide cell takes in the gap between its columns, the tall one
+        // the gap between its rows.
+        assert!(table.contains(r#"<a:tc gridSpan="3">"#), "{table}");
+        assert!(table.contains(r#"<a:tc rowSpan="3">"#), "{table}");
+        // Strokes along the cells' edges, none along the gaps' own.
+        let props = cell_properties(table, r#"<a:tc rowSpan="3">"#);
+        assert!(props.contains(r#"<a:lnB w="6350">"#), "{props}");
+    }
+
+    #[test]
+    fn a_gap_table_across_pages_repeats_its_header_and_the_gap_below_it() {
+        let rows = (1..=30)
+            .map(|i| format!("[Row {i}], [{i}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let document = compile(&format!(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: 2, row-gutter: 5pt, table.header([*Name*], [*N*]), {rows})\n"
+        ));
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert!(pptx.report.slides.len() >= 2);
+        let mut seen = String::new();
+        for (i, report) in pptx.report.slides.iter().enumerate() {
+            assert_eq!(report.tables, 1);
+            let slide =
+                part(&pptx.bytes, &format!("ppt/slides/slide{}.xml", i + 1)).unwrap();
+            let table = &tables(&slide)[0];
+            assert!(texts(table).starts_with("NameN"), "{table}");
+            // Header, gap, then a body row and a gap each, but for the last.
+            let heights = tracks(table, "tr", "h");
+            assert_eq!(heights.len() % 2, 1, "{heights:?}");
+            assert!((heights[1] - 5.0).abs() < 0.01, "{heights:?}");
+            seen += &texts(table).replace("NameN", "");
+        }
+        let all: String = (1..=30).map(|i| format!("Row {i}{i}")).collect();
+        assert_eq!(seen, all);
     }
 
     #[test]
