@@ -449,6 +449,7 @@ mod tests {
     use typst::{Library, LibraryExt, World};
 
     use super::*;
+    use crate::model::{DeckItem, Hyperlink, Paragraph, PlaceholderContent, TextRun};
     use crate::output::pptx::templates::{DEFAULT_MASTER_TEXT_STYLES, theme_xml};
 
     const NS: &str = concat!(
@@ -2160,6 +2161,122 @@ mod tests {
             "{:?}",
             link.hints
         );
+    }
+
+    /// Each linked run's text and the slide it jumps to, by slide.
+    fn slide_jumps(model: &DeckModel) -> Vec<Vec<(String, usize)>> {
+        fn item_runs<'a>(item: &'a DeckItem, runs: &mut Vec<&'a TextRun>) {
+            let paragraphs = |ps: &'a [Paragraph], runs: &mut Vec<&'a TextRun>| {
+                runs.extend(ps.iter().flat_map(|p| &p.runs));
+            };
+            match item {
+                DeckItem::TextBox(text_box) => paragraphs(&text_box.paragraphs, runs),
+                DeckItem::Shape { paragraphs: ps, .. } => paragraphs(ps, runs),
+                DeckItem::Table { grid, .. } => {
+                    for cell in grid.iter().flatten() {
+                        paragraphs(&cell.paragraphs, runs);
+                    }
+                }
+                DeckItem::Group { items } => {
+                    for child in items {
+                        item_runs(child, runs);
+                    }
+                }
+                DeckItem::Picture { .. } | DeckItem::Chart { .. } => {}
+            }
+        }
+        model
+            .slides
+            .iter()
+            .map(|slide| {
+                let mut runs = vec![];
+                for item in &slide.items {
+                    item_runs(item, &mut runs);
+                }
+                for fill in &slide.fills {
+                    if let Some(PlaceholderContent::Text(ps)) = &fill.content {
+                        runs.extend(ps.iter().flat_map(|p| &p.runs));
+                    }
+                }
+                runs.iter()
+                    .filter_map(|run| match run.hyperlink {
+                        Some(Hyperlink::Slide { slide }) => {
+                            Some((run.text.clone(), slide))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn outline_entries_and_references_jump_to_their_slides() {
+        // An outline on slide 1 jumps to each heading's slide; a reference
+        // jumps to its heading's slide, and one to a figure on the slide
+        // it is on doesn't jump. Nothing is reported about the links.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #set text(font: \"DejaVu Sans Mono\")\n\
+             #set heading(numbering: \"1.\")\n\
+             #outline()\n#pagebreak()\n\
+             = Background <bg>\nSee @res.\n#pagebreak()\n\
+             = Results <res>\nBack to @bg, and @fig.\n\
+             #figure(rect(width: 40pt), caption: [A box]) <fig>\n",
+        );
+        let (model, report) = deck(&document, &PptxOptions::default()).unwrap();
+        assert!(
+            report.issues.iter().all(|i| i.kind != IssueKind::Link),
+            "{:?}",
+            report.issues
+        );
+        let jumps = slide_jumps(&model);
+        let to = |slide: &[(String, usize)], text: &str| -> Vec<usize> {
+            slide
+                .iter()
+                .filter(|(t, _)| t.contains(text))
+                .map(|(_, s)| *s)
+                .collect()
+        };
+        assert_eq!(jumps.len(), 3, "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Background"), [2], "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Results"), [3], "{jumps:?}");
+        assert!(jumps[0].iter().all(|(_, s)| [2, 3].contains(s)), "{jumps:?}");
+        assert_eq!(to(&jumps[1], "Section"), [3], "{jumps:?}");
+        assert_eq!(to(&jumps[2], "Section"), [2], "{jumps:?}");
+        assert!(to(&jumps[2], "Figure").is_empty(), "{jumps:?}");
+    }
+
+    #[test]
+    fn a_link_inside_an_outline_entry_keeps_its_own_target() {
+        // The heading's own link stays a URL in the outline; the rest of
+        // the entry jumps to the heading's slide.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #set text(font: \"DejaVu Sans Mono\")\n\
+             #outline()\n#pagebreak()\n\
+             = About #link(\"https://example.com\")[the site]\n",
+        );
+        let (model, _) = deck(&document, &PptxOptions::default()).unwrap();
+        let runs: Vec<&TextRun> = model.slides[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DeckItem::TextBox(text_box) => Some(&text_box.paragraphs),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|p| &p.runs)
+            .collect();
+        let link = |text: &str| {
+            runs.iter()
+                .find(|r| r.text.contains(text))
+                .unwrap_or_else(|| panic!("{text:?} in {runs:?}"))
+                .hyperlink
+                .clone()
+        };
+        assert_eq!(link("About"), Some(Hyperlink::Slide { slide: 2 }));
+        assert_eq!(link("the site"), Some(Hyperlink::Url("https://example.com".into())));
     }
 
     /// The deck template's placeholder fill, as its PDF preview lays one

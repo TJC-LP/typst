@@ -22,7 +22,7 @@
 //! is left out, and its rectangle is the chart's. So is an EMF or WMF
 //! picture's preview (see [`crate::media`]): its rectangle is the picture's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use typst::foundations::{Content, Packed, Smart};
@@ -33,8 +33,8 @@ use typst::layout::{
 };
 use typst::math::EquationElem;
 use typst::model::{
-    Destination, EnumElem, LinkElem, LinkTarget, ListElem, Numbering, ParElem, TableCell,
-    TableElem,
+    Destination, EnumElem, LinkElem, LinkMarker, LinkTarget, ListElem, Numbering,
+    ParElem, TableCell, TableElem,
 };
 use typst::pdf::{PdfMarkerTag, PdfMarkerTagKind, TableCellKind};
 use typst::text::{
@@ -494,12 +494,52 @@ pub(crate) fn read(
         leave_art: templated && leave_art,
         introspector: Some(document.introspector().clone()),
         page_count: document.pages().len(),
+        marker_dests: marker_dests(document.pages()),
         ..Walker::default()
     };
     for (index, page) in document.pages().iter().enumerate() {
         walker.page(index + 1, page);
     }
     walker.finish()
+}
+
+/// Where each link marker on `pages` goes. Typst links what it lays out
+/// for one, a reference, an outline entry or a link, by a link item
+/// (`FrameItem::Link`) after it in its frame and before the marker's end
+/// tag; the marker's tag doesn't say where it goes. Each marker goes where
+/// the first link item inside it, and in no marker inside it, goes.
+fn marker_dests(pages: &[Page]) -> HashMap<Location, Destination> {
+    fn walk(
+        frame: &Frame,
+        open: &mut Vec<Location>,
+        dests: &mut HashMap<Location, Destination>,
+    ) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => walk(&group.frame, open, dests),
+                FrameItem::Tag(Tag::Start(elem, _)) if elem.is::<LinkMarker>() => {
+                    open.extend(elem.location());
+                }
+                FrameItem::Tag(Tag::End(location, ..)) => {
+                    if let Some(i) = open.iter().rposition(|l| l == location) {
+                        open.truncate(i);
+                    }
+                }
+                FrameItem::Link(dest, _) => {
+                    if let Some(&marker) = open.last() {
+                        dests.entry(marker).or_insert_with(|| dest.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut dests = HashMap::new();
+    let mut open = vec![];
+    for page in pages {
+        walk(&page.frame, &mut open, &mut dests);
+    }
+    dests
 }
 
 /// What an open tag is, as far as the export cares.
@@ -821,6 +861,8 @@ struct Walker {
     introspector: Option<Arc<PagedIntrospector>>,
     /// How many pages the document has.
     page_count: usize,
+    /// Where each link marker goes (see [`marker_dests`]).
+    marker_dests: HashMap<Location, Destination>,
     /// The document carries its template: read layout labels.
     templated: bool,
     /// Its master and layouts have the art the deck template draws: leave it
@@ -1182,6 +1224,14 @@ impl Walker {
         } else if let Some(link) = elem.to_packed::<LinkElem>() {
             kind = TagKind::Link;
             link_to = self.link(&link.dest);
+        } else if elem.is::<LinkMarker>() {
+            // What a link, a reference or an outline entry links. A marker
+            // without a link item inside it is left to the link around it,
+            // if any.
+            if let Some(dest) = self.marker_dests.get(&location) {
+                kind = TagKind::Link;
+                link_to = self.dest_link(dest.clone());
+            }
         } else if let Some(eq) = elem.to_packed::<EquationElem>() {
             kind = TagKind::Equation;
             equation = Some(self.equation_start(eq, location, at));
@@ -1382,10 +1432,18 @@ impl Walker {
             return Some(Link::Url(url.as_str().to_string()));
         }
         let introspector = self.introspector.as_deref()?;
-        let page = match dest.resolve_late(introspector).ok()? {
+        self.dest_link(dest.resolve_late(introspector).ok()?)
+    }
+
+    /// Where a link to `dest` goes: its URL, or the page it is on, if the
+    /// document has that page.
+    fn dest_link(&self, dest: Destination) -> Option<Link> {
+        let page = match dest {
             Destination::Url(url) => return Some(Link::Url(url.as_str().to_string())),
             Destination::Position(position) => position.page,
-            Destination::Location(location) => introspector.page(location)?,
+            Destination::Location(location) => {
+                self.introspector.as_deref()?.page(location)?
+            }
         };
         (page.get() <= self.page_count).then_some(Link::Page(page.get()))
     }
