@@ -56,6 +56,7 @@ fixtures! {
     flow_dashed_strokes: "flow/dashed_strokes.typ",
     flow_escapes: "flow/escapes.typ",
     flow_filled_block_banner: "flow/filled_block_banner.typ",
+    flow_gap_tables: "flow/gap_tables.typ",
     flow_images: "flow/images.typ",
     flow_line_dots_direction: "flow/line_dots_direction.typ",
     flow_links: "flow/links.typ",
