@@ -571,6 +571,10 @@ pub struct BorderSide {
     /// Line cap (`@cap`); `None` leaves it to the application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<LineCap>,
+    /// How opaque the border is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------

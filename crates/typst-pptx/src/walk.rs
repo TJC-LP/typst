@@ -180,7 +180,8 @@ pub(crate) struct CellRead {
     pub rect: Rect,
     /// Its inset: left, top, right, bottom, in pt.
     pub inset: [f64; 4],
-    pub fill: Option<Rgb>,
+    /// Its fill, and how opaque it is (255 is opaque).
+    pub fill: Option<(Rgb, u8)>,
     /// Its alignment's horizontal part, when it centres or right-aligns its
     /// text; its vertical part.
     pub align: Option<ParaAlign>,
@@ -326,12 +327,13 @@ pub(crate) struct Marker {
     pub label: bool,
 }
 
-/// A shape's outline: its width in pt, its colour, and its dash pattern
-/// and cap when it is dashed.
+/// A shape's outline: its width in pt, its colour and how opaque that is
+/// (255 is opaque), and its dash pattern and cap when it is dashed.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Outline {
     pub width: f64,
     pub color: Rgb,
+    pub alpha: u8,
     pub dash: Option<(LineDash, LineCap)>,
 }
 
@@ -342,7 +344,8 @@ pub(crate) enum Graphic {
         order: usize,
         rect: Rect,
         kind: ShapeKind,
-        fill: Option<Rgb>,
+        /// Its fill colour, and how opaque it is (255 is opaque).
+        fill: Option<(Rgb, u8)>,
         stroke: Option<Outline>,
         corner_radius: Option<f64>,
         /// A line drawn from its box's bottom-right to its top-left.
@@ -580,8 +583,9 @@ struct FoundCell {
     rowspan: usize,
     x: f64,
     y: f64,
-    fill: Option<Rgb>,
-    /// Why its fill isn't one opaque colour, if it isn't.
+    /// Its fill, and how opaque it is (255 is opaque).
+    fill: Option<(Rgb, u8)>,
+    /// Why its fill isn't one colour, if it isn't.
     fill_issue: Option<&'static str>,
     align: (Option<HAlignment>, Option<VAlignment>),
     inset: Sides<Option<Rel<Length>>>,
@@ -601,12 +605,9 @@ impl FoundCell {
         };
         let (fill, fill_issue) = match cell.fill.as_option() {
             Some(Smart::Custom(Some(paint))) => match style::paint_color(paint) {
-                PaintColor::Solid(rgb, 255) => (Some(rgb), None),
-                PaintColor::Solid(rgb, _) => {
-                    (Some(rgb), Some("is translucent; the deck fills it opaque"))
-                }
+                PaintColor::Solid(rgb, alpha) => (Some((rgb, alpha)), None),
                 PaintColor::Gradient(rgb) => (
-                    Some(rgb),
+                    Some((rgb, 255)),
                     Some("has a gradient fill; the deck uses its first colour"),
                 ),
                 PaintColor::Other => {
@@ -786,7 +787,7 @@ impl Walker {
                     order: 0,
                     rect,
                     kind: ShapeKind::Rect,
-                    fill: Some(rgb),
+                    fill: Some((rgb, 255)),
                     stroke: None,
                     corner_radius: None,
                     reversed: false,
@@ -2143,15 +2144,14 @@ impl Walker {
         let scale = uniform_scale(ts);
         let fill = match shape.fill.as_ref().map(style::paint_color) {
             None => Ok(None),
-            Some(PaintColor::Solid(rgb, 255)) => Ok(Some(rgb)),
-            Some(PaintColor::Solid(_, _)) => Err("a translucent fill"),
+            Some(PaintColor::Solid(rgb, alpha)) => Ok(Some((rgb, alpha))),
             Some(PaintColor::Gradient(_)) => Err("a gradient fill"),
             Some(PaintColor::Other) => Err("a tiling fill"),
         };
         let stroke = match &shape.stroke {
             None => Ok(None),
             Some(stroke) => match style::paint_color(&stroke.paint) {
-                PaintColor::Solid(rgb, 255) => {
+                PaintColor::Solid(rgb, alpha) => {
                     if stroke.dash.as_ref().is_some_and(|d| d.phase.to_pt().abs() > 1e-6)
                     {
                         self.issue(
@@ -2162,10 +2162,10 @@ impl Walker {
                     Ok(Some(Outline {
                         width: stroke.thickness.to_pt() * scale.unwrap_or(1.0),
                         color: rgb,
+                        alpha,
                         dash: style::line_dash(stroke),
                     }))
                 }
-                PaintColor::Solid(..) => Err("a translucent stroke"),
                 PaintColor::Gradient(_) => Err("a gradient stroke"),
                 PaintColor::Other => Err("a tiling stroke"),
             },
@@ -2173,7 +2173,7 @@ impl Walker {
 
         // What the deck model can draw itself: axis-aligned rectangles,
         // rounded rectangles, ellipses and horizontal, vertical or
-        // down-sloping lines, in solid colours.
+        // down-sloping lines, in solid colours, see-through or not.
         let native = match (scale, &fill, &stroke) {
             (Some(scale), Ok(fill), Ok(stroke)) => {
                 let origin = pos.transform(ts);
@@ -3196,6 +3196,7 @@ fn borders(cell: Rect, lines: &[(Rect, &Outline)]) -> CellBorders {
             color: Some(outline.color),
             dash,
             cap,
+            alpha: (outline.alpha < 255).then_some(outline.alpha),
         });
         let near = |a: f64, b: f64| (a - b).abs() <= 0.5 + width / 2.0;
         let covers = |from: f64, to: f64, start: f64, len: f64| {

@@ -1051,7 +1051,7 @@ fn border_side(side: &crate::model::BorderSide) -> Element {
     }
     let (r, g, b) = side.color.map_or((0, 0, 0), |c| (c.r, c.g, c.b));
     a::with_dash(
-        a::border_line(pt_to_emu(side.width_pt).max(1), r, g, b),
+        a::border_line_alpha(pt_to_emu(side.width_pt).max(1), r, g, b, side.alpha),
         side.dash.as_ref(),
         side.cap,
     )
@@ -2909,11 +2909,18 @@ mod tests {
             color: Some(Rgb { r: 0, g: 0, b: 0 }),
             dash: Some(LineDash::Preset(PresetDash::Dash)),
             cap: Some(LineCap::Flat),
+            alpha: None,
         };
         let xml = serialize_fragment(&border_side(&side));
         assert_eq!(
             xml,
             r#"<a:ln w="12700" cap="flat"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln>"#
+        );
+
+        let see_through = BorderSide { alpha: Some(191), ..side };
+        assert_eq!(
+            serialize_fragment(&border_side(&see_through)),
+            r#"<a:ln w="12700" cap="flat"><a:solidFill><a:srgbClr val="000000"><a:alpha val="74902"/></a:srgbClr></a:solidFill><a:prstDash val="dash"/></a:ln>"#
         );
     }
 

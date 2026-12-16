@@ -393,10 +393,13 @@ impl Assets {
                             color: Some(outline.color),
                             dash,
                             cap,
-                            alpha: None,
+                            alpha: opacity(outline.alpha),
                         }
                     }),
-                    fill: fill.map(|color| Fill { color: Some(color), alpha: None }),
+                    fill: fill.map(|(color, alpha)| Fill {
+                        color: Some(color),
+                        alpha: opacity(alpha),
+                    }),
                     corner_radius_pt: corner_radius,
                     reversed,
                     paragraphs: vec![],
@@ -436,6 +439,11 @@ impl Assets {
             embedded: None,
         }
     }
+}
+
+/// An alpha as the model carries it: `None` for opaque.
+fn opacity(alpha: u8) -> Option<u8> {
+    (alpha < 255).then_some(alpha)
 }
 
 fn model_rect(rect: Rect) -> crate::model::Rect {
@@ -967,7 +975,8 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
                     bottom: side(first || r + 1 == last_row, &cell.borders.bottom),
                 };
                 *slot = TableCell {
-                    fill: cell.fill,
+                    fill: cell.fill.map(|(rgb, _)| rgb),
+                    fill_alpha: cell.fill.and_then(|(_, alpha)| opacity(alpha)),
                     borders: Some(borders),
                     h_merge: k > cell.column,
                     v_merge: r > cell.row,

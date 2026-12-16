@@ -1224,9 +1224,22 @@ impl TcPrBuilder {
 /// (`<a:lnL w="...">` etc.).
 #[must_use]
 pub fn border_line(width_emu: Emu, r: u8, g: u8, b: u8) -> Element {
+    border_line_alpha(width_emu, r, g, b, None)
+}
+
+/// A table border line whose colour is `alpha` opaque, out of 255; `None`
+/// or 255 is opaque.
+#[must_use]
+pub fn border_line_alpha(
+    width_emu: Emu,
+    r: u8,
+    g: u8,
+    b: u8,
+    alpha: Option<u8>,
+) -> Element {
     Element::new(Some(A), "ln")
         .with_attr("w", width_emu.to_string())
-        .with_child(solid_fill_rgb(r, g, b))
+        .with_child(solid_fill_rgba(r, g, b, alpha))
 }
 
 /// A border side with no line (`a:noFill`), so neither a table style nor an
