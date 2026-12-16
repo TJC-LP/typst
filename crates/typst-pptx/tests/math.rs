@@ -525,44 +525,123 @@ fn adversarial_equations_stay_where_typst_set_them() {
     assert!(!wrapped(&deck), "{:?}", deck.report.issues);
 }
 
+/// A shape that links: where it goes, whether it jumps to a slide, and
+/// its frame in pt.
+type LinkShape = (String, bool, (f64, f64, f64, f64));
+
+/// The shapes on slide `n` that a click follows (`p:cNvPr/a:hlinkClick`):
+/// where each goes (its relationship's target), whether it jumps to a
+/// slide, and its frame in pt.
+fn link_shapes(deck: &Deck, n: usize) -> Vec<LinkShape> {
+    let rels = deck.slide_rels(n);
+    support::shapes(&deck.slide(n))
+        .into_iter()
+        .filter_map(|sp| {
+            let c_nv_pr = elements(&sp, "p:cNvPr").into_iter().next()?;
+            let click = elements(&c_nv_pr, "a:hlinkClick").into_iter().next()?;
+            let id = click.split("r:id=\"").nth(1)?.split('"').next()?.to_string();
+            let target = rels
+                .split("<Relationship ")
+                .find(|r| r.contains(&format!("Id=\"{id}\"")))
+                .and_then(|r| r.split("Target=\"").nth(1))
+                .and_then(|r| r.split('"').next())
+                .unwrap_or_else(|| panic!("no relationship {id} in {rels}"))
+                .to_string();
+            // Clear, so the math or the picture under it shows.
+            assert!(sp.contains(r#"<a:alpha val="0"/>"#), "{sp}");
+            assert!(texts(&sp).is_empty(), "{sp}");
+            Some((target, click.contains("hlinksldjump"), support::frame_pt(&sp)))
+        })
+        .collect()
+}
+
 #[test]
-fn an_equation_in_a_link_stays_as_its_linked_glyphs() {
-    // In a line or on its own, its glyphs as text, each with the link.
+fn an_equation_in_a_link_is_math_under_a_shape_that_links() {
+    // In a line or on its own: math, with a clear shape over it that
+    // goes where the link goes; Office Math itself holds no link.
     let deck = deck(
         "See #link(\"https://example.com\")[$x^2 + 1$] here.\n\
          #link(\"https://example.org\")[$ a / b $]",
     );
     let slide = deck.slide(1);
-    assert!(equations(&slide).is_empty(), "{slide}");
-    assert!(!slide.contains("mc:AlternateContent"), "{slide}");
-    let rels = deck.slide_rels(1);
-    for (glyph, url) in [('𝑥', "https://example.com"), ('𝑎', "https://example.org")]
-    {
-        let id = rels
-            .split("<Relationship ")
-            .find(|r| r.contains(&format!("Target=\"{url}\"")))
-            .and_then(|r| r.split("Id=\"").nth(1))
-            .and_then(|r| r.split('"').next())
-            .unwrap_or_else(|| panic!("no relationship to {url} in {rels}"));
-        let run = elements(&slide, "a:r")
-            .into_iter()
-            .find(|r| texts(r).contains(glyph))
-            .unwrap_or_else(|| panic!("no run {glyph} in {slide}"));
-        assert!(run.contains(&format!("<a:hlinkClick r:id=\"{id}\"")), "{run}");
+    let found = equations(&slide);
+    assert_eq!(found.len(), 2, "{slide}");
+    assert!(found.iter().all(|math| !math.contains("hlinkClick")), "{slide}");
+    assert_eq!(arg(&found[1], "f", "num"), "𝑎");
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    let links = link_shapes(&deck, 1);
+    let targets: Vec<&str> = links.iter().map(|(t, ..)| t.as_str()).collect();
+    assert_eq!(targets, ["https://example.com", "https://example.org"]);
+    // Each as wide and tall as what typst drew of the equation.
+    let (_, _, (_, y1, w1, h1)) = links[0];
+    let (_, _, (_, y2, w2, h2)) = links[1];
+    assert!(w1 > 30.0 && w1 < 80.0 && h1 > 15.0 && h1 < 40.0, "{links:?}");
+    assert!(w2 > 5.0 && w2 < 30.0 && h2 > 30.0 && y2 > y1 + h1, "{links:?}");
+    // Outside a link, an equation has no shape that links.
+    let deck = self::deck("$ x^2 $");
+    assert!(link_shapes(&deck, 1).is_empty(), "{}", deck.slide(1));
+}
+
+#[test]
+fn a_link_in_an_equation_keeps_its_link() {
+    // A display equation with a link inside it is math, with a clear
+    // shape over what typst links, not over the rest.
+    let deck = deck("$ a + #link(\"https://example.com\")[$b^2$] = c $");
+    let math = equation(&deck);
+    assert_eq!(math_text(&math), "𝑎+𝑏2=𝑐");
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    let links = link_shapes(&deck, 1);
+    assert_eq!(links.len(), 1, "{}", deck.slide(1));
+    let (target, jump, (x, _, w, _)) = &links[0];
+    assert_eq!((target.as_str(), *jump), ("https://example.com", false));
+    assert!(*w < 30.0 && *x > 450.0, "{links:?}");
+
+    // Styled apart (a link coloured by a show rule), the equation is a
+    // picture of it, with the shape over what typst links.
+    let deck = self::deck(
+        "#show link: set text(fill: blue)\n\
+         $ a + #link(\"https://example.com\")[$b^2$] = c $",
+    );
+    assert!(equations(&deck.slide(1)).is_empty(), "{}", deck.slide(1));
+    assert!(deck.slide(1).contains("<p:pic>"), "{}", deck.slide(1));
+    let links = link_shapes(&deck, 1);
+    assert_eq!(links.len(), 1, "{}", deck.slide(1));
+    assert!(links[0].2.2 < 30.0, "{links:?}");
+
+    // In a line, where its glyphs stay text, the glyphs keep the link.
+    let deck = self::deck(
+        "#show link: set text(fill: blue)\n\
+         See $a + #link(\"https://example.com\")[$b$]$ here.",
+    );
+    assert!(link_shapes(&deck, 1).is_empty(), "{}", deck.slide(1));
+    let run = elements(&deck.slide(1), "a:r")
+        .into_iter()
+        .find(|r| texts(r).contains('𝑏'))
+        .unwrap_or_else(|| panic!("no run 𝑏 in {}", deck.slide(1)));
+    assert!(run.contains("<a:hlinkClick"), "{run}");
+}
+
+#[test]
+fn an_equation_that_links_to_a_slide_stays_math() {
+    // A fraction that jumps to another slide: stacked math, as typst
+    // set it, under a clear shape that jumps there.
+    let deck = deck("See #link(<two>)[$1/2$] for the half.\n#pagebreak()\n= Two <two>");
+    let math = equation(&deck);
+    assert_eq!(elements(&math, "m:f").len(), 1, "{math}");
+    for run in elements(&math, "m:r") {
+        assert!(run.contains(r#"sz="2400""#), "{run}");
     }
-    let issue = deck.report.issues.iter().find(|i| i.kind == IssueKind::Math);
-    let issue = issue.unwrap_or_else(|| panic!("{:?}", deck.report.issues));
-    assert!(issue.message.contains("link"), "{}", issue.message);
-    // Outside a link, an equation is math.
-    let math = equation(&self::deck("$ x^2 $"));
-    assert!(!math.contains("hlinkClick"), "{math}");
+    let links = link_shapes(&deck, 1);
+    assert_eq!(links.len(), 1, "{}", deck.slide(1));
+    assert_eq!((links[0].0.as_str(), links[0].1), ("slide2.xml", true));
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
 }
 
 #[test]
 fn an_equation_in_an_outline_entry_or_a_reference_stays_math() {
     // The outline lists a heading with an equation, and a reference's
-    // supplement holds one: each is math, without the jump, and the text
-    // around it keeps the jump to the heading's slide.
+    // supplement holds one: each is math, without the jump in it, and the
+    // text around it keeps the jump to the heading's slide.
     let deck = deck(
         "#set heading(numbering: \"1.\")\n\
          #outline()\n#pagebreak()\n\
@@ -591,6 +670,9 @@ fn an_equation_in_an_outline_entry_or_a_reference_stays_math() {
             .find(|r| texts(r).contains(word))
             .unwrap_or_else(|| panic!("no run {word} in {slide}"));
         assert!(run.contains(&format!("<a:hlinkClick r:id=\"{id}\"")), "{run}");
+        // A clear shape over the equation jumps there too.
+        let links = link_shapes(&deck, n);
+        assert!(links.iter().any(|(t, jump, _)| t == to && *jump), "{links:?}");
     }
 }
 

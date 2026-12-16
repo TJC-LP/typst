@@ -197,6 +197,9 @@ pub(crate) fn build(
         for graphic in graphics {
             items.push((graphic.order(), assets.item(graphic, &mut slide_report)));
         }
+        for (order, rect, link) in page.links {
+            items.push((order, link_area(rect, &link)));
+        }
         for chart in page.charts {
             slide_report.charts += 1;
             items.push((chart.order, assets.chart(chart)));
@@ -2740,14 +2743,41 @@ fn text_run(run: &Run) -> TextRun {
             }),
             spacing_pt: letter_spacing(run.tracking),
         },
-        hyperlink: style.link.as_ref().map(|link| match link {
-            Link::Url(url) => Hyperlink::Url(link_target(url)),
-            // The page's number, until every page has its slides (see
-            // `link_slides`).
-            Link::Page(page) => Hyperlink::Slide { slide: *page },
-        }),
+        hyperlink: style.link.as_ref().map(hyperlink),
         is_line_break: false,
         math: run.omml.clone(),
+    }
+}
+
+/// Where a link goes, as the deck holds it.
+fn hyperlink(link: &Link) -> Hyperlink {
+    match link {
+        Link::Url(url) => Hyperlink::Url(link_target(url)),
+        // The page's number, until every page has its slides (see
+        // `link_slides`).
+        Link::Page(page) => Hyperlink::Slide { slide: *page },
+    }
+}
+
+/// A see-through rectangle over what typst links at `rect` that goes
+/// where the link goes (see [`crate::walk::PageRead::links`]): a click
+/// on it in a slide show follows the link. Its fill is there but clear,
+/// as `PowerPoint` takes a click only on a shape's fill or outline.
+fn link_area(rect: Rect, link: &Link) -> DeckItem {
+    DeckItem::Shape {
+        bounds: model_rect(rect),
+        kind: ShapeKind::Rect,
+        stroke: None,
+        fill: Some(Fill {
+            color: Some(crate::model::Rgb { r: 0xFF, g: 0xFF, b: 0xFF }),
+            alpha: Some(0),
+        }),
+        corner_radius_pt: None,
+        reversed: false,
+        paragraphs: vec![],
+        text_style: None,
+        rotation_deg: 0.0,
+        link: Some(hyperlink(link)),
     }
 }
 

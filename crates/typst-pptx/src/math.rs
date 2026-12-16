@@ -26,6 +26,7 @@ use typst::math::{
     PrimesElem, RootElem, ScriptsElem, StretchElem, UnderbraceElem, UnderbracketElem,
     UnderlineElem, UnderparenElem, UndershellElem, VecElem,
 };
+use typst::model::LinkElem;
 use typst::text::{LinebreakElem, SpaceElem, TextElem};
 use typst::utils::default_math_class;
 use unicode_math_class::MathClass;
@@ -387,6 +388,11 @@ impl Reader {
         }
         if let Some(mid) = content.to_packed::<MidElem>() {
             return self.row(&mid.body, styles);
+        }
+        // A link is what it links: the deck keeps the link apart from the
+        // math (see `crate::walk`).
+        if let Some(link) = content.to_packed::<LinkElem>() {
+            return self.row(&link.body, styles);
         }
         if let Some(root) = content.to_packed::<RootElem>() {
             let degree = match root.index.get_ref(styles) {

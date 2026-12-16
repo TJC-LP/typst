@@ -142,6 +142,12 @@ pub(crate) struct PageRead {
     /// Pictures of display equations as typst drew them, for readers
     /// without Office Math: where each is, and its PNG.
     pub equation_pictures: Vec<(Rect, Vec<u8>)>,
+    /// What typst links in equations that become `PowerPoint` math or a
+    /// picture (an equation in a link, a link in an equation), which a
+    /// click on the math or the picture can't follow: each area's frame
+    /// order, where it is, and where it goes. The deck lays a see-through
+    /// shape over each that goes there.
+    pub links: Vec<(usize, Rect, Link)>,
     pub issues: Vec<Issue>,
 }
 
@@ -594,9 +600,6 @@ struct OpenTag {
     /// For links: where the link goes, or `None` for a place in the
     /// document no page shows.
     link: Option<Link>,
-    /// Whether the link is a link element's own, as opposed to one a
-    /// reference, an outline entry or a citation makes of its content.
-    own_link: bool,
     /// For lists and enums: index into `Walker::lists`.
     list: Option<usize>,
 }
@@ -816,8 +819,9 @@ struct FoundEquation {
     numbered: bool,
     /// The equation as OMML, or why it can't be.
     omml: Result<math::Omml, String>,
-    /// In a link: it stays as its glyphs, even a display equation.
-    linked: bool,
+    /// What typst links of it: each link's location, where it goes, and
+    /// what it draws of the equation in it.
+    links: Vec<(Location, Link, Rect)>,
     /// A display equation's own paragraph scope.
     scope: Option<usize>,
     /// Where its runs start in `Walker::runs`.
@@ -928,6 +932,7 @@ impl Walker {
             text_boxes: vec![],
             notes: None,
             equation_pictures: vec![],
+            links: vec![],
             issues: vec![],
         };
         // A page fill becomes a rectangle under everything else.
@@ -1116,6 +1121,7 @@ impl Walker {
                         self.equations[e].texts.push((self.order, extent, math, drawn));
                         let y = pos.transform(ts).y.to_pt();
                         self.equations[e].placed.push((self.groups.clone(), Some(y)));
+                        self.equation_link(e, extent);
                     }
                 }
                 FrameItem::Shape(shape, span) => {
@@ -1185,7 +1191,6 @@ impl Walker {
         let mut kind = TagKind::Other;
         let mut scope = None;
         let mut link_to = None;
-        let mut own_link = false;
         let mut list = None;
         let mut equation = None;
         let in_list = self.tags.iter().any(|t| matches!(t.kind, TagKind::List(_)));
@@ -1228,7 +1233,6 @@ impl Walker {
         } else if let Some(link) = elem.to_packed::<LinkElem>() {
             kind = TagKind::Link;
             link_to = self.link(&link.dest);
-            own_link = true;
         } else if elem.is::<LinkMarker>() {
             // What a link, a reference or an outline entry links. A marker
             // without a link item inside it is left to the link around it,
@@ -1425,7 +1429,6 @@ impl Walker {
             kind,
             scope,
             link: link_to,
-            own_link,
             list,
             equation,
         });
@@ -1486,20 +1489,14 @@ impl Walker {
         let block = eq.block.get(none);
         // Typst numbers only display equations.
         let numbered = block && eq.numbering.get_ref(none).is_some();
-        // An equation in a link stays as its glyphs, which keep the link.
-        // One in a reference, an outline entry or a citation is math
-        // without the jump, which the text around it keeps: a heading's
-        // equation stays math in the outline that lists it.
-        let linked = self.tags.iter().any(|t| t.own_link && t.link.is_some());
-        let omml = if linked {
-            Err("it is in a link, which its glyphs keep".to_string())
-        } else {
-            math::convert(eq)
-        };
+        // What typst links of it, in a link or with one inside, keeps the
+        // link: a see-through shape over it goes there (see
+        // `equation_end`).
+        let omml = math::convert(eq);
         // A display equation OMML can't hold becomes a picture (see
         // `equation_end`); one in a line stays as its glyphs.
         if let Err(why) = &omml
-            && (!block || linked)
+            && !block
             && self.once(IssueKind::Math, location)
         {
             let why = why.clone();
@@ -1518,7 +1515,7 @@ impl Walker {
             block,
             numbered,
             omml,
-            linked,
+            links: vec![],
             scope,
             runs: self.runs.len(),
             tag_y: at.y.to_pt(),
@@ -1535,9 +1532,7 @@ impl Walker {
     fn in_equation(&self) -> Option<usize> {
         let e = self.tags.iter().rev().find_map(|t| t.equation)?;
         let found = &self.equations[e];
-        ((found.omml.is_ok() || (found.block && !found.linked))
-            && found.page == self.page)
-            .then_some(e)
+        ((found.omml.is_ok() || found.block) && found.page == self.page).then_some(e)
     }
 
     /// The group a tag at `at` is in, if any, and whether that group is
@@ -1643,6 +1638,34 @@ impl Walker {
         self.extend_placeholders(bbox);
         let item = FrameItem::Shape(shape.clone(), typst::syntax::Span::detached());
         self.equations[e].shapes.push((bbox, detached, (item, pos, ts)));
+        self.equation_link(e, bbox);
+    }
+
+    /// Adds what equation `e` draws at `rect` to the area of the link it is
+    /// in, if it is in one: the innermost link, reference or outline entry
+    /// around it, in the equation or outside it.
+    fn equation_link(&mut self, e: usize, rect: Rect) {
+        let Some(tag) = self.tags.iter().rev().find(|t| t.kind == TagKind::Link) else {
+            return;
+        };
+        let Some(link) = &tag.link else { return };
+        let links = &mut self.equations[e].links;
+        match links.iter_mut().find(|(location, ..)| *location == tag.location) {
+            Some((.., area)) => *area = area.union(rect),
+            None => links.push((tag.location, link.clone(), rect)),
+        }
+    }
+
+    /// Lays a see-through shape over each area of an equation that typst
+    /// links, on its page, that goes where the link goes: `PowerPoint` math
+    /// holds no click action, and a picture one only as a whole.
+    fn link_areas(&mut self, page: usize, links: Vec<(Location, Link, Rect)>) {
+        for (_, link, rect) in links {
+            let order = self.next_order();
+            if let Some(read) = self.pages.get_mut(&page) {
+                read.links.push((order, rect, link));
+            }
+        }
     }
 
     /// An equation's end: the runs it drew on its page become one run of
@@ -1656,9 +1679,10 @@ impl Walker {
     fn equation_end(&mut self, e: usize, at: Point) {
         let wraps = self.wraps(e, at);
         let found = &mut self.equations[e];
-        if found.omml.is_err() && (!found.block || found.linked) {
+        if found.omml.is_err() && !found.block {
             return;
         }
+        let links = std::mem::take(&mut found.links);
         let omml = found.omml.clone();
         let (page, block, numbered, tag_y) =
             (found.page, found.block, found.numbered, found.tag_y);
@@ -1794,6 +1818,7 @@ impl Walker {
                         ),
                     ));
                 }
+                self.link_areas(page, links);
                 self.runs.extend(rest);
                 return;
             }
@@ -1924,6 +1949,7 @@ impl Walker {
         });
         self.runs.push(raw);
         self.runs.extend(rest);
+        self.link_areas(page, links);
     }
 
     /// Draws the lines an equation kept aside after all.
