@@ -179,6 +179,9 @@ pub(crate) struct TableRead {
     /// Its cells, then a cell for each place in a gap between its columns
     /// or rows that no cell covers.
     pub cells: Vec<CellRead>,
+    /// Whether its cells draw pictures or shapes, which stay on the page
+    /// over the table, where typst drew them.
+    pub overlaid: bool,
 }
 
 /// One cell of a [`TableRead`]: where it starts in the table's grid, what
@@ -3082,9 +3085,10 @@ impl Walker {
             }
         }
 
-        // Tables: each part whose cells hold only text becomes a PowerPoint
-        // table, read off its cells and the strokes typst drew; the fills
-        // and strokes it drew go. Others stay as typst drew them.
+        // Tables: each part whose cells hold text, and pictures and shapes
+        // apart from it, becomes a PowerPoint table, read off its cells and
+        // the strokes typst drew; the fills and strokes it drew go, the
+        // pictures and shapes stay over it. Others stay as typst drew them.
         let mut tables: BTreeMap<usize, (usize, Vec<Rect>)> = BTreeMap::new();
         for t in 0..self.tables.len() {
             if let Some((index, contents)) = self.table(t) {
@@ -3418,7 +3422,25 @@ impl Walker {
                 .is_some_and(|&(part, c)| part == t && c.is_some() == cell)
         };
         let graphics = &self.pages.get(&page)?.graphics;
-        let in_cell = graphics.iter().any(|g| mine(g, true));
+        // What a cell draws beside its text (a picture, a shape) goes over
+        // the table where typst drew it; text in the same lines would go
+        // under it, or where the picture was, in the table's cell.
+        let runs = &self.runs;
+        let beside_text = |g: &Graphic| {
+            let Some(&(_, Some(c))) = in_table.get(&g.order()) else {
+                return false;
+            };
+            let rect = g.rect();
+            runs.iter().filter(|raw| raw.cell == Some((t, c))).any(|raw| {
+                let size = raw.run.style.size;
+                let top = raw.y - raw.run.ascent * size;
+                let bottom = raw.y + raw.run.descent * size;
+                bottom.min(rect.bottom()) - top.max(rect.y) > 0.5
+            })
+        };
+        let in_cell: Vec<&Graphic> = graphics.iter().filter(|g| mine(g, true)).collect();
+        let overlaid = !in_cell.is_empty();
+        let in_cell = in_cell.into_iter().any(beside_text);
         // The strokes along each cell's edges.
         let lines: Vec<(Rect, &Outline)> = graphics
             .iter()
@@ -3479,7 +3501,7 @@ impl Walker {
         let found = &self.tables[t];
         let mut why_not = found.why_not;
         if in_cell {
-            why_not = Some("a cell holds a shape or a picture");
+            why_not = Some("a cell holds a shape or a picture beside its text");
         }
         let frames = found.frames;
         let drawn = (
@@ -3572,6 +3594,7 @@ impl Walker {
             gap_rows,
             header_rows: grid.header_rows,
             cells,
+            overlaid,
         };
         let in_table = &self.in_table;
         let read = self.pages.get_mut(&page)?;

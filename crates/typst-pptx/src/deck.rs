@@ -919,6 +919,9 @@ fn table_fills(
             Some(_) if text || drawn.contains(name) => {
                 format!("the placeholder {name:?} holds more than its table")
             }
+            Some(_) if table.overlaid => format!(
+                "the table in placeholder {name:?} has pictures or shapes over its cells, which stay where typst drew them"
+            ),
             Some(_) if covered.contains(&index) => format!(
                 "the table in placeholder {name:?} is drawn over something typst drew before it"
             ),

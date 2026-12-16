@@ -1524,19 +1524,41 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_a_shape_in_a_cell_stays_as_drawn() {
+    fn a_table_with_a_shape_in_a_cell_keeps_it_over_the_table() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\
-             #table(columns: 2, [A], rect(width: 10pt, height: 10pt, fill: red))\n",
+             #table(columns: 2, [A], rect(width: 10pt, height: 10pt, fill: rgb(\"#ff0000\")), \
+             image(\"pic.png\", width: 20pt), [B])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        assert_eq!(texts(table), "AB");
+        // The shape and the picture go after the table, over it.
+        let at = slide.find("<a:tbl>").unwrap();
+        let shape = slide.find(r#"<a:srgbClr val="FF0000"/>"#).unwrap();
+        let picture = slide.find("<p:pic>").unwrap();
+        assert!(at < shape && at < picture, "{slide}");
+    }
+
+    #[test]
+    fn a_table_with_a_shape_beside_a_cells_text_stays_as_drawn() {
+        // Text on the shape's line would go under it in the table's cell.
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: 2, [A], [B #box(rect(width: 10pt, height: 10pt, fill: red))])\n",
         );
         let pptx = pptx(&document, &PptxOptions::default()).unwrap();
         assert_eq!(pptx.report.slides[0].tables, 0);
         let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
         assert!(tables(&slide).is_empty() && slide.contains("<a:t>A</a:t>"), "{slide}");
-        assert!(
-            pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table
-                && i.message.contains("a cell holds a shape"))
-        );
+        assert!(pptx.report.issues.iter().any(|i| {
+            i.kind == IssueKind::Table
+                && i.message
+                    .contains("a cell holds a shape or a picture beside its text")
+        }));
     }
 
     #[test]
