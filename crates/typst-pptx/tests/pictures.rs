@@ -499,4 +499,45 @@ fn turned_content_cut_by_a_clip_stays_cut() {
         })
         .count();
     assert_eq!(pictured, 3, "{issues:?}");
+
+    // Clipped inside a turned frame (a cover image, a circle in a box, a
+    // rectangle in a rounded box): nothing drawn larger than its clip, a
+    // turned picture the clip's size for each, and no warning that the
+    // deck shows all of it.
+    let right = |&(x, _, _, _): &(f64, f64, f64, f64)| x >= 650.0;
+    let larger = |&(_, _, w, h): &(f64, f64, f64, f64)| w > 120.5 || h > 60.5;
+    for sp in shapes(&slide) {
+        let frame = frame_pt(&sp);
+        if right(&frame) {
+            assert!(!sp.contains(r#"<a:srgbClr val="7030A0"/>"#), "{sp}");
+            assert!(!larger(&frame), "{sp}");
+        }
+    }
+    let turned: Vec<_> = pictures
+        .iter()
+        .filter(|p| rot(p))
+        .map(|p| frame_pt(p))
+        .filter(right)
+        .collect();
+    assert!(!turned.iter().any(larger), "{turned:?}");
+    let sized = |w: f64, h: f64| {
+        turned
+            .iter()
+            .filter(|f| (f.2 - w).abs() < 0.5 && (f.3 - h).abs() < 0.5)
+            .count()
+    };
+    assert_eq!(sized(120.0, 60.0), 1, "{turned:?}");
+    assert_eq!(sized(80.0, 40.0), 2, "{turned:?}");
+    assert!(
+        !issues.iter().any(|i| i.message.contains("shows all of it")
+            && (i.message.contains("an image") || i.message.contains("a shape"))),
+        "{issues:?}"
+    );
+    let cut = issues
+        .iter()
+        .filter(|i| {
+            i.message.contains("turned") && i.message.contains("a clipped frame cuts")
+        })
+        .count();
+    assert_eq!(cut, 3, "{issues:?}");
 }

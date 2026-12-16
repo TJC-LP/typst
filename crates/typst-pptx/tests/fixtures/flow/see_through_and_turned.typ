@@ -85,3 +85,12 @@
 #place(dx: 400pt, dy: 300pt, box(clip: true, width: 120pt, height: 120pt, fill: yellow,
   pad(50pt, rotate(30deg, box(width: 20pt, height: 20pt,
     place(rect(width: 200pt, height: 10pt, fill: red)))))))
+
+// Clipped inside a turned frame: what the clip cuts is a picture cut to
+// it, turned with the frame.
+#place(dx: 700pt, dy: 90pt, rotate(25deg,
+  image("/assets/image1.png", width: 120pt, height: 60pt, fit: "cover")))
+#place(dx: 720pt, dy: 240pt, rotate(20deg, box(clip: true, width: 80pt, height: 40pt,
+  fill: yellow, circle(radius: 40pt, fill: purple))))
+#place(dx: 720pt, dy: 380pt, rotate(20deg, box(clip: true, width: 80pt, height: 40pt,
+  radius: 20pt, fill: yellow, rect(width: 100pt, height: 60pt, fill: purple))))

@@ -2089,6 +2089,13 @@ impl Walker {
         !clip.contains(rect, 0.5)
     }
 
+    /// Whether a clip opened in the turned group being walked cuts `rect`:
+    /// what it cuts is drawn as a picture cut to it upright and turned with
+    /// the group, as typst cuts it, not drawn whole.
+    fn cut_in_turn(&self, rect: Rect) -> bool {
+        self.turn.is_some() && self.clip().is_some_and(|clip| !clip.contains(rect, 0.5))
+    }
+
     fn check_clip(&mut self, rect: Rect, what: &str) {
         if self.clipped(rect) {
             self.issue(
@@ -2452,6 +2459,19 @@ impl Walker {
             if fill.is_none() && stroke.is_none() {
                 return;
             }
+            if self.cut_in_turn(bbox) {
+                let item =
+                    FrameItem::Shape(shape.clone(), typst::syntax::Span::detached());
+                self.rasterize(
+                    order,
+                    &item,
+                    pos,
+                    ts,
+                    bbox,
+                    "a turned shape that a clipped frame cuts",
+                );
+                return;
+            }
             // A picture holds only what the clip shows; a native shape all.
             self.check_clip(bbox, "a shape");
             let placeholder = self.open_placeholder();
@@ -2651,8 +2671,9 @@ impl Walker {
             _ => None,
         };
         let page = self.page;
+        let cut = self.cut_in_turn(rect);
         match (uniform_scale(ts), embeddable) {
-            (Some(scale), Some((ext, bytes))) => {
+            (Some(scale), Some((ext, bytes))) if !cut => {
                 // The file's own picture shows all of it, past any clip.
                 self.check_clip(rect, "an image");
                 let rect = Rect::new(
@@ -2676,6 +2697,9 @@ impl Walker {
             }
             (scale, _) => {
                 let what = match (scale, image.kind()) {
+                    (Some(_), _) if cut => {
+                        "a turned image that a clipped frame cuts".into()
+                    }
                     (None, _) => format!(
                         "an image drawn rotated or skewed that can't be turned in the deck ({})",
                         self.why_unturned()
