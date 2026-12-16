@@ -2686,22 +2686,45 @@ fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
         }
         for item in &mut slide.items {
             item_runs(item, &mut relink);
-            item_links(item, &mut |link| relink_to(link));
         }
+        relink_shapes(&mut slide.items, &mut |link| relink_to(link));
     }
 }
 
-/// Calls `f` on the click action of each shape in `item`.
-fn item_links(item: &mut DeckItem, f: &mut impl FnMut(&mut Option<Hyperlink>)) {
-    match item {
-        DeckItem::Shape { link, .. } => f(link),
-        DeckItem::Group { items } => {
-            for child in items {
-                item_links(child, f);
-            }
+/// Calls `f` on the click action of each shape in `items`, and leaves off
+/// each see-through link area (see [`link_area`]) whose link `f` left off:
+/// with nowhere to go, it would only take the clicks meant for what it
+/// covers while the slide is edited. A group left empty goes too.
+fn relink_shapes(items: &mut Vec<DeckItem>, f: &mut impl FnMut(&mut Option<Hyperlink>)) {
+    items.retain_mut(|item| match item {
+        DeckItem::Shape { link, .. } => {
+            let linked = link.is_some();
+            f(link);
+            let dropped = linked && link.is_none();
+            !(dropped && is_link_area(item))
         }
-        _ => {}
-    }
+        DeckItem::Group { items } => {
+            let had_items = !items.is_empty();
+            relink_shapes(items, f);
+            !had_items || !items.is_empty()
+        }
+        _ => true,
+    });
+}
+
+/// Whether `item` looks like a [`link_area`]: a rectangle with no outline,
+/// a clear fill and no text.
+fn is_link_area(item: &DeckItem) -> bool {
+    matches!(
+        item,
+        DeckItem::Shape {
+            kind: ShapeKind::Rect,
+            stroke: None,
+            fill: Some(Fill { alpha: Some(0), .. }),
+            paragraphs,
+            ..
+        } if paragraphs.is_empty()
+    )
 }
 
 /// Calls `f` on each text run in `item`.
@@ -2913,6 +2936,32 @@ mod tests {
         };
         assert_eq!(link(&slides[1].items[0]), Some(Hyperlink::Slide { slide: 4 }));
         assert_eq!(link(&slides[1].items[1]), None);
+
+        // A clear link area whose link is left off goes, and a group it
+        // leaves empty with it; one that still links stays.
+        let rect = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+        let mut slides = vec![
+            DeckSlide::default(),
+            DeckSlide {
+                items: vec![
+                    link_area(rect, &Link::Page(3)),
+                    link_area(rect, &Link::Page(2)),
+                    DeckItem::Group { items: vec![link_area(rect, &Link::Page(2))] },
+                    DeckItem::Group {
+                        items: vec![shape(2), link_area(rect, &Link::Page(9))],
+                    },
+                ],
+                ..DeckSlide::default()
+            },
+        ];
+        link_slides(&mut slides, &[1, 2, 4]);
+        let items = &slides[1].items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(link(&items[0]), Some(Hyperlink::Slide { slide: 4 }));
+        // Only areas go: a shape with no fill keeps its place.
+        let DeckItem::Group { items: group } = &items[1] else { panic!("{items:?}") };
+        assert_eq!(group.len(), 1, "{group:?}");
+        assert_eq!(link(&group[0]), None);
     }
 
     fn style(size: f64, bold: bool) -> RunStyle {

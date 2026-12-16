@@ -10,7 +10,7 @@ use super::template_types::{
 };
 use crate::model::{
     AssetHandle, DeckItem, DeckModel, DeckSlide, DeckTextBox, FontFace, Hyperlink,
-    NamedColor, PlaceholderContent, PlannedPlaceholderFill, Rgb, Size,
+    NamedColor, PlaceholderContent, PlannedPlaceholderFill, Rgb, ShapeKind, Size,
     TableCell as ModelTableCell, ThemeModel,
 };
 use crate::output::ir::{
@@ -139,11 +139,10 @@ fn unshare_item_charts(
 }
 
 /// Leaves off each link to a slide the deck doesn't have, which would point
-/// at no part; the run keeps its text.
+/// at no part; the run keeps its text, and a see-through link area goes.
 fn drop_missing_slide_links(slides: &mut [Slide]) {
     let count = slides.len();
     for slide in slides {
-        let fills = slide.fills.iter_mut().map(|fill| &mut fill.content);
         let drop = |link: &mut Option<Hyperlink>| {
             if let Some(Hyperlink::Slide { slide }) = *link
                 && !(1..=count).contains(&slide)
@@ -151,11 +150,40 @@ fn drop_missing_slide_links(slides: &mut [Slide]) {
                 *link = None;
             }
         };
+        let fills = slide.fills.iter_mut().map(|fill| &mut fill.content);
         for item in slide.items.iter_mut().chain(fills) {
             item_runs(item, &mut |run| drop(&mut run.hyperlink));
-            item_links(item, &mut |link| drop(link));
+        }
+        relink_shapes(&mut slide.items, &mut |link| drop(link));
+        for fill in &mut slide.fills {
+            item_links(&mut fill.content, &mut |link| drop(link));
         }
     }
+}
+
+/// Calls `f` on the click action of each shape in `items`, and leaves off
+/// each see-through link area (a rectangle with no outline, a clear fill
+/// and no text) whose link `f` left off: with nowhere to go, it would only
+/// take the clicks meant for what it covers while the slide is edited. A
+/// group left empty goes too.
+fn relink_shapes(items: &mut Vec<Item>, f: &mut impl FnMut(&mut Option<Hyperlink>)) {
+    items.retain_mut(|item| match item {
+        Item::Shape(shape) => {
+            let linked = shape.link.is_some();
+            f(&mut shape.link);
+            let link_area = shape.kind == ShapeKind::Rect
+                && shape.stroke.is_none()
+                && shape.fill.as_ref().is_some_and(|fill| fill.alpha == Some(0))
+                && shape.paragraphs.as_ref().is_none_or(Vec::is_empty);
+            !(linked && shape.link.is_none() && link_area)
+        }
+        Item::Group(group) => {
+            let had_items = !group.items.is_empty();
+            relink_shapes(&mut group.items, f);
+            !had_items || !group.items.is_empty()
+        }
+        _ => true,
+    });
 }
 
 /// Calls `f` on the click action of each shape in `item`.
@@ -976,14 +1004,42 @@ mod tests {
             ))],
             ..DeckSlide::default()
         };
+        // A clear area that links over what it covers: to the second slide,
+        // kept; to the fifth, left off, in a group too, which goes with it.
+        let area = |slide: usize| DeckItem::Shape {
+            bounds: Rect::from_origin_size(
+                Point { x_pt: 72.0, y_pt: 200.0 },
+                Size { w_pt: 40.0, h_pt: 20.0 },
+            ),
+            kind: crate::model::ShapeKind::Rect,
+            stroke: None,
+            fill: Some(crate::model::Fill {
+                color: Some(crate::model::Rgb { r: 0xFF, g: 0xFF, b: 0xFF }),
+                alpha: Some(0),
+            }),
+            corner_radius_pt: None,
+            reversed: false,
+            paragraphs: vec![],
+            text_style: None,
+            rotation_deg: 0.0,
+            link: Some(Hyperlink::Slide { slide }),
+        };
+        let mut first = slide(vec![run("Next", 2), run("Gone", 5)]);
+        first
+            .items
+            .extend([area(2), area(5), DeckItem::Group { items: vec![area(5)] }]);
         let model = DeckModel {
             size: Size { w_pt: 960.0, h_pt: 540.0 },
-            slides: vec![slide(vec![run("Next", 2), run("Gone", 5)]), slide(vec![])],
+            slides: vec![first, slide(vec![])],
             assets: AssetStore::default(),
             theme: None,
             diagnostics: Vec::new(),
         };
         let context = ExportContext::from_model(&model).unwrap();
+        let items = &context.slides[0].items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let Item::Shape(shape) = &items[1] else { panic!("a shape: {items:?}") };
+        assert_eq!(shape.link, Some(Hyperlink::Slide { slide: 2 }));
         let Item::TextBox(text_box) = &context.slides[0].items[0] else {
             panic!("a text box");
         };

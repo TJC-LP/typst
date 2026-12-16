@@ -635,6 +635,19 @@ fn an_equation_that_links_to_a_slide_stays_math() {
     assert_eq!(links.len(), 1, "{}", deck.slide(1));
     assert_eq!((links[0].0.as_str(), links[0].1), ("slide2.xml", true));
     assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+
+    // A link to the slide it is on is left off, and its clear shape
+    // with it: in a list item and in a table's cell.
+    for body in [
+        "- item #link(<self>)[$a/b$] <self>",
+        "#table(columns: 2, [#link(<self>)[$1/2$]], [cell]) <self>",
+    ] {
+        let deck = self::deck(body);
+        let slide = deck.slide(1);
+        assert_eq!(equations(&slide).len(), 1, "{body}: {slide}");
+        assert!(!slide.contains("hlinkClick"), "{body}: {slide}");
+        assert!(!slide.contains(r#"<a:alpha val="0"/>"#), "{body}: {slide}");
+    }
 }
 
 #[test]
