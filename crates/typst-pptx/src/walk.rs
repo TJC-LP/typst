@@ -3422,30 +3422,39 @@ impl Walker {
                 .is_some_and(|&(part, c)| part == t && c.is_some() == cell)
         };
         let graphics = &self.pages.get(&page)?.graphics;
-        // What a cell draws beside its text (a picture, a shape) goes over
-        // the table where typst drew it; text in the same lines would go
-        // under it, or where the picture was, in the table's cell.
+        // What a cell draws (a picture, a shape) goes over the table where
+        // typst drew it, and the cell's text is written from where typst
+        // put its first line. Text in the same lines as a picture would go
+        // under it, or where the picture was, in the table's cell; and text
+        // both above and below one would be written one line after another,
+        // on or under it. Either keeps the table as typst drew it.
         let runs = &self.runs;
-        let beside_text = |g: &Graphic| {
-            let Some(&(_, Some(c))) = in_table.get(&g.order()) else {
-                return false;
-            };
-            let rect = g.rect();
-            runs.iter().filter(|raw| raw.cell == Some((t, c))).any(|raw| {
+        // The top and bottom of each line of text in cell `c`.
+        let text_of = |c: usize| {
+            runs.iter().filter(move |raw| raw.cell == Some((t, c))).map(|raw| {
                 let size = raw.run.style.size;
-                let top = raw.y - raw.run.ascent * size;
-                let bottom = raw.y + raw.run.descent * size;
-                bottom.min(rect.bottom()) - top.max(rect.y) > 0.5
+                (raw.y - raw.run.ascent * size, raw.y + raw.run.descent * size)
             })
         };
         let in_cell: Vec<&Graphic> = graphics.iter().filter(|g| mine(g, true)).collect();
         let overlaid = !in_cell.is_empty();
-        // The cells that draw something over the table.
-        let drawing: BTreeSet<usize> = in_cell
-            .iter()
-            .filter_map(|g| in_table.get(&g.order()).and_then(|&(_, c)| c))
-            .collect();
-        let in_cell = in_cell.into_iter().any(beside_text);
+        // The cells that draw something over the table, with the top and
+        // bottom of what they draw.
+        let mut drawing: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+        let mut beside_text = false;
+        for g in &in_cell {
+            let Some(&(_, Some(c))) = in_table.get(&g.order()) else { continue };
+            let rect = g.rect();
+            beside_text |= text_of(c)
+                .any(|(top, bottom)| bottom.min(rect.bottom()) - top.max(rect.y) > 0.5);
+            let span = drawing.entry(c).or_insert((rect.y, rect.bottom()));
+            *span = (span.0.min(rect.y), span.1.max(rect.bottom()));
+        }
+        // A cell whose text isn't all above or all below what it draws.
+        let between_text = drawing.iter().any(|(&c, &(top, bottom))| {
+            !text_of(c).all(|(_, b)| b <= top + 0.5)
+                && !text_of(c).all(|(t, _)| t >= bottom - 0.5)
+        });
         // The strokes along each cell's edges.
         let lines: Vec<(Rect, &Outline)> = graphics
             .iter()
@@ -3505,8 +3514,10 @@ impl Walker {
         }
         let found = &self.tables[t];
         let mut why_not = found.why_not;
-        if in_cell {
+        if beside_text {
             why_not = Some("a cell holds a shape or a picture beside its text");
+        } else if between_text {
+            why_not = Some("a cell holds a shape or a picture between its text");
         }
         let frames = found.frames;
         let drawn = (
@@ -3572,7 +3583,9 @@ impl Walker {
                 // text keeps its text where typst put it, from the top: in
                 // the middle of the cell, it would go under the picture.
                 v_align: match cell.align.1 {
-                    Some(VAlignment::Horizon) if !drawing.contains(&c) => VAlign::Middle,
+                    Some(VAlignment::Horizon) if !drawing.contains_key(&c) => {
+                        VAlign::Middle
+                    }
                     Some(VAlignment::Bottom) => VAlign::Bottom,
                     _ => VAlign::Top,
                 },

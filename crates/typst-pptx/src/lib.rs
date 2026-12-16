@@ -1751,6 +1751,54 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_with_text_above_and_below_a_picture_keeps_the_table_as_drawn() {
+        // Written one line after another from the top, the text below the
+        // picture would land on it or under it, whatever the alignment.
+        for cell in [
+            "[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: horizon)[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: bottom)[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: horizon)[one #image(\"pic.png\", height: 30pt) two \
+             #image(\"pic.png\", height: 30pt) three]",
+            "[top text #line(length: 100%) bottom text]",
+        ] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 540pt)\n\
+                 #table(columns: (200pt,) * 3, gutter: 6pt, {cell}, \
+                 [#image(\"pic.png\", height: 30pt) below only], \
+                 [above only #image(\"pic.png\", height: 30pt)])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{cell}");
+            assert!(
+                pptx.report.issues.iter().any(|i| {
+                    i.kind == IssueKind::Table
+                        && i.message.contains(
+                            "a cell holds a shape or a picture between its text",
+                        )
+                }),
+                "{cell}: {:?}",
+                pptx.report.issues
+            );
+            let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+            for text in ["top", "bottom", "three"] {
+                if cell.contains(text) {
+                    assert!(slide.contains(text), "{text}: {slide}");
+                }
+            }
+        }
+        // Text on one side of each cell's pictures: a table.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #table(columns: (200pt,) * 2, gutter: 6pt, \
+             [#image(\"pic.png\", height: 30pt) below only], \
+             [above only #image(\"pic.png\", height: 30pt)])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1, "{:?}", pptx.report.issues);
+    }
+
+    #[test]
     fn cells_span_the_gaps_between_their_columns_and_rows() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\
