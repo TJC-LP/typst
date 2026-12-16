@@ -3581,11 +3581,11 @@ impl Walker {
                 },
                 // A cell that draws a picture or a shape above or below its
                 // text keeps its text where typst put it, from the top: in
-                // the middle of the cell, it would go under the picture.
+                // the middle or at the bottom of the cell, it could go under
+                // the picture.
                 v_align: match cell.align.1 {
-                    Some(VAlignment::Horizon) if !drawing.contains_key(&c) => {
-                        VAlign::Middle
-                    }
+                    _ if drawing.contains_key(&c) => VAlign::Top,
+                    Some(VAlignment::Horizon) => VAlign::Middle,
                     Some(VAlignment::Bottom) => VAlign::Bottom,
                     _ => VAlign::Top,
                 },

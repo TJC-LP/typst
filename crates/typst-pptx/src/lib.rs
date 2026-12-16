@@ -1799,6 +1799,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bottom_aligned_cell_keeps_its_text_above_its_picture() {
+        // At the cell's bottom, the text would go under the picture: it is
+        // written from the top, where typst put it.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), stroke: 1pt, \
+             table.cell(align: bottom)[Caption #image(\"pic.png\", height: 30pt)], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let deck = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(deck.report.slides[0].tables, 1, "{:?}", deck.report.issues);
+        let slide = part(&deck.bytes, "ppt/slides/slide1.xml").unwrap();
+        let off_y = |from: usize| -> f64 {
+            let y = slide[from..].split("<a:off ").nth(1).unwrap();
+            let y = y.split("y=\"").nth(1).unwrap().split('"').next().unwrap();
+            y.parse::<f64>().unwrap() / 12700.0
+        };
+        let frame = off_y(slide.find("<p:graphicFrame>").unwrap());
+        let picture = off_y(slide.find("<p:pic>").unwrap());
+        let props = cell_properties(&tables(&slide)[0], "<a:tc>");
+        let props = props.split('>').next().unwrap();
+        assert!(!props.contains("anchor"), "{props}");
+        let top = props.split("marT=\"").nth(1).unwrap().split('"').next().unwrap();
+        let top = top.parse::<f64>().unwrap() / 12700.0;
+        // Low in the cell, its line ending above the picture.
+        assert!(top > 60.0 && frame + top + 11.0 < picture, "{top} {frame} {picture}");
+    }
+
+    #[test]
     fn cells_span_the_gaps_between_their_columns_and_rows() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\
