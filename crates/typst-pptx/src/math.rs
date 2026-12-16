@@ -84,7 +84,7 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
         Rows::One(nodes) => unaligned(nodes),
         Rows::Many(rows) => vec![Node::EqArr(rows)],
     };
-    let nodes = spaced_operators(nodes);
+    let nodes = spaced_operators(nodes, block);
     let mut math = Element::new(Some("m"), "oMath");
     for node in &nodes {
         math = math.with_child(node.omml());
@@ -807,12 +807,15 @@ fn operator_class(node: &Node) -> Option<MathClass> {
 /// where `PowerPoint` may set it tighter: one beside quoted text (a unit, a
 /// word), and a relation at the start of a row, which typst spaces on its
 /// right. Elsewhere `PowerPoint` spaces operators as typst does. Rows at
-/// the equation's own size only: typst doesn't space operators in scripts
-/// or in a fraction's parts in a line.
-fn spaced_operators(nodes: Vec<Node>) -> Vec<Node> {
+/// text size or larger only: typst doesn't space operators in scripts, or
+/// in a stacked fraction's parts or a matrix's cells in a line, which are
+/// script size. `display`: whether the row is at display size, where those
+/// parts and cells are at text size.
+fn spaced_operators(nodes: Vec<Node>, display: bool) -> Vec<Node> {
     let quoted =
         |node: Option<&Node>| matches!(node, Some(Node::Run { spaced: true, .. }));
-    let nodes: Vec<Node> = nodes.into_iter().map(Node::spaced_operators).collect();
+    let nodes: Vec<Node> =
+        nodes.into_iter().map(|node| node.spaced_operators(display)).collect();
     // Alignment points are no operands, but stand between none either.
     let shown: Vec<usize> = (0..nodes.len())
         .filter(|&i| !matches!(nodes[i], Node::Align | Node::Space))
@@ -1014,19 +1017,45 @@ fn arg(name: &'static str, nodes: &[Node]) -> Element {
 }
 
 impl Node {
-    /// The node with [`spaced_operators`] in the rows inside it at its own
-    /// size: an array's rows, a delimiter's content, what an operator
-    /// applies to.
-    fn spaced_operators(self) -> Self {
+    /// The node with [`spaced_operators`] in the rows inside it at text
+    /// size or larger: an array's rows, a delimiter's content, what an
+    /// operator applies to, a root's body and a fraction set in a line of
+    /// its own row (at its own size); a stacked fraction's parts and a
+    /// matrix's cells, one size smaller, only in a row at display size
+    /// (see [`spaced_operators`]). Not scripts, limits or a root's degree.
+    fn spaced_operators(self, display: bool) -> Self {
+        let rows = |rows: Vec<Vec<Node>>, display: bool| -> Vec<Vec<Node>> {
+            rows.into_iter().map(|row| spaced_operators(row, display)).collect()
+        };
         match self {
-            Self::EqArr(rows) => {
-                Self::EqArr(rows.into_iter().map(spaced_operators).collect())
-            }
+            Self::EqArr(rows_) => Self::EqArr(rows(rows_, display)),
             Self::Delim { open, close, body } => {
-                Self::Delim { open, close, body: spaced_operators(body) }
+                Self::Delim { open, close, body: spaced_operators(body, display) }
             }
-            Self::Nary { chr, sub, sup, under, body } => {
-                Self::Nary { chr, sub, sup, under, body: spaced_operators(body) }
+            Self::Nary { chr, sub, sup, under, body } => Self::Nary {
+                chr,
+                sub,
+                sup,
+                under,
+                body: spaced_operators(body, display),
+            },
+            Self::Rad { degree, body } => {
+                Self::Rad { degree, body: spaced_operators(body, display) }
+            }
+            Self::Frac { num, den, kind: "lin", small } => Self::Frac {
+                num: spaced_operators(num, display),
+                den: spaced_operators(den, display),
+                kind: "lin",
+                small,
+            },
+            Self::Frac { num, den, kind, small } if display && !small => Self::Frac {
+                num: spaced_operators(num, false),
+                den: spaced_operators(den, false),
+                kind,
+                small,
+            },
+            Self::Matrix(cells) if display => {
+                Self::Matrix(cells.into_iter().map(|row| rows(row, false)).collect())
             }
             node => node,
         }

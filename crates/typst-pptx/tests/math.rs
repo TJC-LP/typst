@@ -1158,3 +1158,39 @@ fn operators_beside_text_or_at_a_start_keep_typst_s_spaces() {
         assert!(!math.contains("<m:nor/>"), "{body}: {math}");
     }
 }
+
+#[test]
+fn operators_beside_text_in_fractions_roots_and_matrices_keep_typst_s_spaces() {
+    // In a display fraction's parts, a root and a display matrix's cells,
+    // typst sets text at text size or larger and spaces an operator beside
+    // quoted text: so does the deck.
+    let spaced = "\u{205F}×\u{205F}";
+    for body in [
+        "$ (\"a\" times \"b\") / 2 $",
+        "$ 1 / (\"a\" times \"b\") $",
+        "$ sqrt(\"a\" times \"b\") $",
+        "See $sqrt(\"a\" times \"b\")$ here.",
+        "$ root(3, \"a\" times \"b\") $",
+        "$ mat(\"a\" times \"b\", 1; 2, 3) $",
+        "See $(\"a\" times \"b\") slash 2$ here.",
+    ] {
+        let math = equation(&deck(body));
+        let runs = math_runs(&math);
+        assert!(runs.contains(&(spaced.to_string(), true)), "{body}: {runs:?}");
+    }
+    // In a fraction's parts or a matrix's cells in a line, a script, or a
+    // fraction in a display fraction's parts, typst sets text at script
+    // size and doesn't space it: nor does the deck.
+    for body in [
+        "See $(\"a\" times \"b\")/2$ here.",
+        "See $mat(\"a\" times \"b\", 1)$ here.",
+        "$ x^(\"a\" times \"b\") $",
+        "$ ((\"a\" times \"b\") / 2) / 3 $",
+        "$ root(\"a\" times \"b\", 2) $",
+    ] {
+        let math = equation(&deck(body));
+        let runs = math_runs(&math);
+        assert!(!runs.iter().any(|(t, _)| t.contains('\u{205F}')), "{body}: {runs:?}");
+        assert!(runs.contains(&("×".to_string(), false)), "{body}: {runs:?}");
+    }
+}
