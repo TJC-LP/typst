@@ -3508,15 +3508,20 @@ impl Walker {
             drawn.0.into_iter().chain(frames.map(Rect::right)).reduce(f64::max),
             drawn.1.into_iter().chain(frames.map(Rect::bottom)).reduce(f64::max),
         );
-        let grid = why_not.is_none().then(|| Grid::new(found, drawn, &edges)).flatten();
-        let Some(grid) = grid else {
-            let why = why_not.unwrap_or("its cells aren't in rows and columns");
-            self.issue_on(
-                page,
-                IssueKind::Table,
-                format!("a table stays as typst drew it: {why}"),
-            );
-            return None;
+        let grid = match why_not {
+            Some(why) => Err(why),
+            None => Grid::new(found, drawn, &edges),
+        };
+        let grid = match grid {
+            Ok(grid) => grid,
+            Err(why) => {
+                self.issue_on(
+                    page,
+                    IssueKind::Table,
+                    format!("a table stays as typst drew it: {why}"),
+                );
+                return None;
+            }
         };
 
         let mut cells = vec![];
@@ -3696,16 +3701,17 @@ impl Grid {
         found: &FoundTable,
         drawn: (Option<f64>, Option<f64>),
         edges: &[Vec<f64>; 2],
-    ) -> Option<Self> {
+    ) -> Result<Self, &'static str> {
+        const NO_GRID: &str = "its cells aren't in rows and columns";
         let cells = &found.cells;
-        let n = cells.iter().map(|c| c.column + c.colspan).max()?;
+        let n = cells.iter().map(|c| c.column + c.colspan).max().ok_or(NO_GRID)?;
         // Its rows here, in order: those a cell starts in.
         let rows: BTreeSet<usize> = cells.iter().map(|c| c.row).collect();
         let rows: Vec<usize> = rows.into_iter().collect();
         let mut tops = vec![f64::INFINITY; rows.len()];
         let mut lefts = vec![None::<f64>; n + 1];
         for c in cells {
-            let r = rows.binary_search(&c.row).ok()?;
+            let r = rows.binary_search(&c.row).map_err(|_| NO_GRID)?;
             tops[r] = tops[r].min(c.y);
             let left = lefts[c.column].get_or_insert(c.x);
             *left = left.min(c.x);
@@ -3722,7 +3728,7 @@ impl Grid {
         // At the bottom, what it drew below its last row's top is that
         // row's edge: its text ends at its last baseline (typst's default
         // bottom edge), above the descent counted here.
-        let last = *rows.last()?;
+        let last = *rows.last().ok_or(NO_GRID)?;
         let text_bottom = cells
             .iter()
             .filter(|c| c.row + c.rowspan > last)
@@ -3742,7 +3748,7 @@ impl Grid {
         let mut last = 0;
         for i in 1..=n {
             if let Some(x) = lefts[i] {
-                let from = lefts[last]?;
+                let from = lefts[last].ok_or(NO_GRID)?;
                 for (k, bound) in bounds.iter_mut().enumerate().take(i + 1).skip(last) {
                     *bound = from + (x - from) * (k - last) as f64 / (i - last) as f64;
                 }
@@ -3751,40 +3757,51 @@ impl Grid {
         }
         let mut row_bounds = tops.clone();
         row_bounds.push(bottom);
+        // Its columns and rows start one after the other, left to right and
+        // top to bottom (not so in a right-to-left table, whose first
+        // column is on the right).
+        let increasing = |starts: &[f64]| starts.windows(2).all(|w| w[0] + 0.1 < w[1]);
+        if !increasing(&bounds) || !increasing(&row_bounds) {
+            return Err(NO_GRID);
+        }
 
         // Where each column and row ends: before the gap to the next one,
         // where typst left one. A gap shows where something the table drew
         // ends before the next one starts; where nothing does, the gutter
-        // set on the table says how wide it is, when that is a length.
+        // set on the table says how wide it is, when that is a length. A
+        // gutter of a fraction or a ratio, with nothing drawn along it,
+        // can't be read: the cell before it would take it in, and its text,
+        // aligned right or centred, would move by it.
         let size = cells.iter().find_map(|c| c.text_size).unwrap_or(11.0);
         let ends = |starts: &[f64],
                     edges: &[f64],
                     axis: usize,
-                    track: &dyn Fn(usize) -> usize| {
+                    track: &dyn Fn(usize) -> usize,
+                    known: &dyn Fn(usize) -> bool| {
             (0..starts.len() - 1)
                 .map(|i| {
                     let next = starts[i + 1];
-                    if i + 2 == starts.len() {
-                        return next;
+                    // Between columns no cell starts in, there is nothing
+                    // to tell a gap by.
+                    if i + 2 == starts.len() || !known(i) {
+                        return Ok(next);
                     }
-                    gap_start(edges, starts[i], next)
+                    let gutter = found.gutters[axis].as_ref();
+                    let end = gap_start(edges, starts[i], next)
                         .or_else(|| {
-                            fixed_gutter(found.gutters[axis].as_ref(), track(i), size)
-                                .map(|g| next - g)
+                            fixed_gutter(gutter, track(i), size).map(|g| next - g)
                         })
-                        .map_or(next, |end| end.clamp(starts[i], next))
+                        .ok_or(
+                            "it has gutters between its columns or rows whose size \
+                             can't be read",
+                        )?;
+                    Ok(end.max(starts[i]).min(next))
                 })
-                .collect::<Vec<f64>>()
+                .collect::<Result<Vec<f64>, &'static str>>()
         };
-        let mut column_ends = ends(&bounds, &edges[0], 0, &|i| i);
-        // Between columns no cell starts in, there is nothing to tell a gap
-        // by.
-        for (i, end) in column_ends.iter_mut().enumerate() {
-            if !known[i] || !known[i + 1] {
-                *end = bounds[i + 1];
-            }
-        }
-        let row_ends = ends(&row_bounds, &edges[1], 1, &|r| rows[r]);
+        let column_ends =
+            ends(&bounds, &edges[0], 0, &|i| i, &|i| known[i] && known[i + 1])?;
+        let row_ends = ends(&row_bounds, &edges[1], 1, &|r| rows[r], &|_| true)?;
 
         // The grid's tracks, gaps included: each one's start and size, and
         // where each column and row of the table's is among them.
@@ -3804,14 +3821,14 @@ impl Grid {
         let (columns, column_at) = tracks(&bounds, &column_ends);
         let (heights, row_at) = tracks(&row_bounds, &row_ends);
         if columns.iter().chain(&heights).any(|t| t.1.is_nan() || t.1 <= 0.1) {
-            return None;
+            return Err(NO_GRID);
         }
 
         let mut rects = vec![];
         let mut spans = vec![];
         let mut covered = BTreeSet::new();
         for c in cells {
-            let r = rows.binary_search(&c.row).ok()?;
+            let r = rows.binary_search(&c.row).map_err(|_| NO_GRID)?;
             let span =
                 rows[r..].iter().take_while(|&&row| row < c.row + c.rowspan).count();
             let (last_row, last_column) = (r + span - 1, c.column + c.colspan - 1);
@@ -3857,7 +3874,7 @@ impl Grid {
             0 => 0,
             h => row_at.get(h).copied().unwrap_or(heights.len()),
         };
-        Some(Self {
+        Ok(Self {
             rect: Rect::new(
                 bounds[0],
                 row_bounds[0],
@@ -3891,16 +3908,20 @@ fn gap_start(edges: &[f64], from: f64, to: f64) -> Option<f64> {
 }
 
 /// The size of a table's `n`th gutter, in pt, where its sizing fixes one:
-/// a length (an em at the text's `size`); the last of its tracks repeats,
-/// as typst repeats it. `None` for a size relative to the room the table
-/// has, a fraction, `auto` or no gutter.
+/// none, `auto` (a gutter holds nothing to size it by) or a length (an em
+/// at the text's `size`); the last of its tracks repeats, as typst repeats
+/// it. `None` for a size relative to the
+/// room the table has, or a fraction of what is left of it.
 fn fixed_gutter(gutter: Option<&TrackSizings>, n: usize, size: f64) -> Option<f64> {
-    let tracks = &gutter?.0;
-    match tracks.get(n).or(tracks.last())? {
-        Sizing::Rel(r) if r.rel.is_zero() => {
+    let Some(tracks) = gutter.map(|g| &g.0) else {
+        return Some(0.0);
+    };
+    match tracks.get(n).or(tracks.last()) {
+        None | Some(Sizing::Auto) => Some(0.0),
+        Some(Sizing::Rel(r)) if r.rel.is_zero() => {
             Some(r.abs.abs.to_pt() + r.abs.em.get() * size)
         }
-        _ => None,
+        Some(_) => None,
     }
 }
 

@@ -1666,6 +1666,57 @@ mod tests {
     }
 
     #[test]
+    fn a_gutter_whose_size_cant_be_read_keeps_the_table_as_drawn() {
+        // A fraction or a ratio, with nothing drawn along it: a cell would
+        // take in the gap, and its right-aligned text would move by it.
+        for gutter in ["1fr", "5%"] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 300pt)\n\
+                 #table(columns: (150pt, 150pt, 150pt), column-gutter: {gutter}, \
+                 stroke: none, align: right, [a], [b], [c])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert!(
+                pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table
+                    && i.message.contains("whose size can't be read")),
+                "{gutter}: {:?}",
+                pptx.report.issues
+            );
+        }
+        // Drawn along, the same gaps can be read: a table.
+        let document = compile(
+            "#set page(width: 960pt, height: 300pt)\n\
+             #table(columns: (150pt, 150pt, 150pt), column-gutter: 1fr, \
+             align: right, [a], [b], [c])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(tracks(&tables(&slide)[0], "gridCol", "w").len(), 5);
+    }
+
+    #[test]
+    fn a_right_to_left_table_with_gutters_stays_as_drawn() {
+        // Its columns start right to left.
+        for gutter in ["column-gutter: 12pt", "row-gutter: 6pt", "gutter: 5%"] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 300pt)\n#set text(dir: rtl)\n\
+                 #table(columns: (200pt, 150pt, 100pt), {gutter}, \
+                 [one], [two], [three], [four], [five], [six])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert!(
+                pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table),
+                "{gutter}"
+            );
+            let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+            assert!(slide.contains("<a:t>six</a:t>"), "{gutter}: {slide}");
+        }
+    }
+
+    #[test]
     fn cells_span_the_gaps_between_their_columns_and_rows() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\
