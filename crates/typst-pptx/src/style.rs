@@ -503,6 +503,13 @@ const PRESET_TOLERANCE: f64 = 0.15;
 /// preset only where that draws its lengths, and as it is otherwise, in
 /// line widths. `PowerPoint` has no dash phase: the pattern starts at the
 /// line's start.
+///
+/// A round or square cap reaches half the line's width past each end of a
+/// typst dash, into the gap after it and the one before, so a dash of no
+/// length is a dot as wide as the line. `PowerPoint` draws a dash's caps
+/// inside its length: each dash is written one width longer and each gap
+/// one width shorter, which keeps the pattern's length, and a gap the caps
+/// close is none.
 pub fn line_dash(stroke: &FixedStroke) -> Option<(LineDash, LineCap)> {
     let dash = stroke.dash.as_ref()?;
     let width = stroke.thickness.to_pt();
@@ -518,12 +525,19 @@ pub fn line_dash(stroke: &FixedStroke) -> Option<(LineDash, LineCap)> {
     // Dash, gap, dash, gap ...: an odd-length pattern runs twice, so its
     // second round starts with a gap.
     let repeat = if array.len() % 2 == 1 { 2 } else { 1 };
-    let lengths: Vec<f64> = array
+    let mut lengths: Vec<f64> = array
         .iter()
         .cycle()
         .take(array.len() * repeat)
         .map(|l| l / width)
         .collect();
+    if cap != LineCap::Flat {
+        for pair in lengths.chunks_exact_mut(2) {
+            let caps = pair[1].min(1.0);
+            pair[0] += caps;
+            pair[1] -= caps;
+        }
+    }
     let preset = PRESET_DASHES.iter().find(|(preset, _)| {
         preset.len() == lengths.len()
             && preset
@@ -631,14 +645,50 @@ mod tests {
         assert!(line_dash(&FixedStroke::default()).is_none());
     }
 
+    fn capped(width: f64, array: &[f64], cap: typst::visualize::LineCap) -> LineDash {
+        let mut stroke = stroke(width, array);
+        stroke.cap = cap;
+        let (dash, written_cap) = line_dash(&stroke).expect("dashed");
+        assert_ne!(written_cap, LineCap::Flat);
+        dash
+    }
+
     #[test]
-    fn round_caps_are_kept() {
-        let mut dotted = stroke(4.0, &[0.0, 8.0]);
-        dotted.cap = typst::visualize::LineCap::Round;
-        assert!(matches!(
-            line_dash(&dotted),
-            Some((LineDash::Custom(_), LineCap::Round))
-        ));
+    fn round_dots_are_a_width_long() {
+        use typst::visualize::LineCap::Round;
+        // Dots 4 pt wide, 8 pt apart: a dot, then a gap of one width, the
+        // preset PowerPoint calls round dot.
+        assert_eq!(capped(4.0, &[0.0, 8.0], Round), LineDash::Preset(PresetDash::SysDot));
+        // 2 pt wide, 6 pt apart: a dot and two widths of gap.
+        assert_eq!(capped(2.0, &[0.0, 6.0], Round), custom(&[(1.0, 2.0)]));
+        // Dots as far apart as they are wide touch: no gap left.
+        assert_eq!(capped(3.0, &[0.0, 3.0], Round), custom(&[(1.0, 0.0)]));
+        // Closer still, they overlap: the pattern keeps its length.
+        assert_eq!(capped(4.0, &[0.0, 2.0], Round), custom(&[(0.5, 0.0)]));
+    }
+
+    #[test]
+    fn round_and_square_caps_lengthen_the_dashes() {
+        use typst::visualize::LineCap::{Round, Square};
+        // 6 pt dashes 9 pt apart, 3 pt wide: 9 pt drawn, 6 pt between.
+        assert_eq!(capped(3.0, &[6.0, 9.0], Round), custom(&[(3.0, 2.0)]));
+        assert_eq!(capped(3.0, &[6.0, 9.0], Square), custom(&[(3.0, 2.0)]));
+        // "dotted" with round caps: dots a width long, two widths drawn,
+        // and a 2 pt gap of which the caps take one width.
+        assert_eq!(capped(1.0, &[1.0, 2.0], Round), custom(&[(2.0, 1.0)]));
+        // A dash and a dot, each cap taking from both gaps around it.
+        assert_eq!(
+            capped(2.0, &[8.0, 6.0, 0.0, 6.0], Round),
+            custom(&[(5.0, 2.0), (1.0, 2.0)])
+        );
+        // Presets match the lengths as drawn: 2 on, 2 off with round caps
+        // is 3 and 1, sysDash.
+        assert_eq!(
+            capped(1.0, &[2.0, 2.0], Round),
+            LineDash::Preset(PresetDash::SysDash)
+        );
+        // Flat caps are drawn as they are.
+        assert_eq!(written(3.0, &[6.0, 9.0]), custom(&[(2.0, 3.0)]));
     }
 
     #[test]

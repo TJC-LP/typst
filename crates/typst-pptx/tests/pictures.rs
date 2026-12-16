@@ -136,12 +136,12 @@ fn dashed_strokes_keep_their_dashes() {
     let custom = lines_in("C00000");
     assert_eq!(custom.len(), 1, "{slide}");
     assert_eq!(dash(&custom[0]), "400000/150000 100000/150000");
-    // Round dots: dashes of no length (the shortest the schema takes) with
-    // round caps, 8 pt apart on a line 4 pt wide.
+    // Round dots 8 pt apart on a line 4 pt wide: a dot as long as the line
+    // is wide, then a gap as long, PowerPoint's round dot.
     let dots = lines_in("548235");
     assert_eq!(dots.len(), 1, "{slide}");
     assert!(dots[0].contains(r#"cap="rnd""#), "{}", dots[0]);
-    assert_eq!(dash(&dots[0]), "1/200000");
+    assert_eq!(dash(&dots[0]), "sysDot");
 
     // Rectangles: dashed, dotted over a fill (one shape), dash-dotted and
     // a pattern of their own.

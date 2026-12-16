@@ -160,8 +160,7 @@ pub fn with_dash(
 
 /// A length in multiples of the line width as `ST_PositivePercentage`:
 /// thousandths of a percent, so 100000 is one line width. The schema takes
-/// no 0, so a dash of no length (a dot, with round caps) is the shortest it
-/// takes.
+/// no 0, so a dash or a gap of no length is the shortest it takes.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to u32's range
 fn line_width_percent(widths: f64) -> String {
     let value = (widths * 100_000.0).round().clamp(1.0, f64::from(i32::MAX));
