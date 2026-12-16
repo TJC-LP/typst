@@ -2646,17 +2646,18 @@ fn link_target(url: &str) -> String {
 /// Points each link to a page, which names the page's number while the
 /// pages are read, at the page's first slide (`first_slides`, by page): a
 /// page may continue on more slides than one. A link to a page without a
-/// slide is left off.
+/// slide is left off, and so is one to the slide the link is on: a jump
+/// there goes nowhere, and the text looks the same without it.
 fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
-    let mut relink = |run: &mut TextRun| {
-        if let Some(Hyperlink::Slide { slide }) = &mut run.hyperlink {
-            match slide.checked_sub(1).and_then(|page| first_slides.get(page)) {
-                Some(first) => *slide = *first,
-                None => run.hyperlink = None,
+    for (index, slide) in slides.iter_mut().enumerate() {
+        let mut relink = |run: &mut TextRun| {
+            if let Some(Hyperlink::Slide { slide: target }) = &mut run.hyperlink {
+                match target.checked_sub(1).and_then(|page| first_slides.get(page)) {
+                    Some(&first) if first != index + 1 => *target = first,
+                    _ => run.hyperlink = None,
+                }
             }
-        }
-    };
-    for slide in slides {
+        };
         for fill in &mut slide.fills {
             match &mut fill.content {
                 Some(PlaceholderContent::Text(paragraphs)) => {
@@ -2759,9 +2760,10 @@ mod tests {
 
     #[test]
     fn links_to_pages_go_to_their_first_slides() {
-        // Page 2 continued on slides 2 and 3: a link to page 3 goes to
-        // slide 4, one to page 1 stays on slide 1, and one to a page
-        // without a slide is left off.
+        // Page 2 continued on slides 2 and 3: a link on slide 2 to page 3
+        // goes to slide 4, one to page 1 stays on slide 1, and one to a
+        // page without a slide is left off, as is one to page 2, which
+        // starts on the slide the link is on.
         let linked = |page: usize| TextRun {
             text: format!("page {page}"),
             hyperlink: Some(Hyperlink::Slide { slide: page }),
@@ -2773,45 +2775,49 @@ mod tests {
         };
         let paragraph = Paragraph {
             props: ParaProps::default(),
-            runs: vec![linked(3), linked(1), linked(7), url.clone()],
+            runs: vec![linked(3), linked(1), linked(7), linked(2), url.clone()],
         };
-        let mut slides = vec![DeckSlide {
-            fills: vec![PlannedPlaceholderFill {
-                placeholder: "body".into(),
-                node_ids: vec![],
-                content: Some(PlaceholderContent::Text(vec![paragraph.clone()])),
-                autostyle: true,
-                autofit: true,
-                paginate: true,
-                rows_per_slide: None,
-            }],
-            items: vec![DeckItem::Group {
-                items: vec![DeckItem::TextBox(DeckTextBox::new(
-                    crate::model::Rect::from_origin_size(
-                        Point { x_pt: 0.0, y_pt: 0.0 },
-                        Size { w_pt: 10.0, h_pt: 10.0 },
-                    ),
-                    vec![],
-                    vec![paragraph],
-                    None,
-                    None,
-                    false,
-                    false,
-                ))],
-            }],
-            ..DeckSlide::default()
-        }];
+        let mut slides = vec![
+            DeckSlide::default(),
+            DeckSlide {
+                fills: vec![PlannedPlaceholderFill {
+                    placeholder: "body".into(),
+                    node_ids: vec![],
+                    content: Some(PlaceholderContent::Text(vec![paragraph.clone()])),
+                    autostyle: true,
+                    autofit: true,
+                    paginate: true,
+                    rows_per_slide: None,
+                }],
+                items: vec![DeckItem::Group {
+                    items: vec![DeckItem::TextBox(DeckTextBox::new(
+                        crate::model::Rect::from_origin_size(
+                            Point { x_pt: 0.0, y_pt: 0.0 },
+                            Size { w_pt: 10.0, h_pt: 10.0 },
+                        ),
+                        vec![],
+                        vec![paragraph],
+                        None,
+                        None,
+                        false,
+                        false,
+                    ))],
+                }],
+                ..DeckSlide::default()
+            },
+        ];
         link_slides(&mut slides, &[1, 2, 4]);
         let expected = [
             Some(Hyperlink::Slide { slide: 4 }),
             Some(Hyperlink::Slide { slide: 1 }),
             None,
+            None,
             url.hyperlink,
         ];
-        let Some(PlaceholderContent::Text(filled)) = &slides[0].fills[0].content else {
+        let Some(PlaceholderContent::Text(filled)) = &slides[1].fills[0].content else {
             panic!("a text fill");
         };
-        let DeckItem::Group { items } = &slides[0].items[0] else { panic!("a group") };
+        let DeckItem::Group { items } = &slides[1].items[0] else { panic!("a group") };
         let DeckItem::TextBox(text_box) = &items[0] else { panic!("a text box") };
         for paragraphs in [filled, &text_box.paragraphs] {
             let links: Vec<_> =
