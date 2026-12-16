@@ -178,6 +178,89 @@ fn dashed_strokes_keep_their_dashes() {
 }
 
 #[test]
+fn dots_caps_and_direction_keep_typsts_dashes() {
+    let deck = deck_fixture("flow/line_dots_direction.typ");
+    let slide = deck.slide(1);
+    // Every line is a shape, the one at 180° too.
+    assert!(elements(&slide, "p:pic").is_empty(), "{slide}");
+    let lines: Vec<String> = shapes(&slide)
+        .into_iter()
+        .filter(|sp| sp.contains(r#"prst="line""#))
+        .collect();
+    let in_color = |color: &str| -> Vec<&String> {
+        lines.iter().filter(|sp| sp.contains(color)).collect()
+    };
+    let attr = |xml: &str, name: &str| -> String {
+        let (_, rest) = xml.split_once(&format!(r#"{name}=""#)).unwrap();
+        rest[..rest.find('"').unwrap()].to_string()
+    };
+    let dash = |sp: &str| -> String {
+        if sp.contains("<a:prstDash") {
+            return attr(sp, "<a:prstDash val");
+        }
+        elements(sp, "a:ds")
+            .iter()
+            .map(|ds| format!("{}/{}", attr(ds, "d"), attr(ds, "sp")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // Round dots, a width long, the rest of the pattern the gap (none for
+    // dots as far apart as they are wide, nor for "dotted" with round
+    // caps, which typst draws solid); and round- and square-capped dashes
+    // a width longer than typst's dash, flat ones as they are.
+    let capped: Vec<String> = in_color("548235")
+        .into_iter()
+        .chain(in_color("1F4E79"))
+        .chain(in_color("7030A0").into_iter().take(1))
+        .map(|sp| format!("{} {}", attr(sp, "cap"), dash(sp)))
+        .collect();
+    assert_eq!(
+        capped,
+        [
+            "rnd sysDot",
+            "rnd 100000/200000",
+            "rnd 100000/1",
+            "rnd 166667/1",
+            "rnd 300000/200000",
+            "sq 300000/200000",
+            "flat 200000/300000",
+            "rnd 500000/200000 100000/200000",
+        ],
+        "{slide}"
+    );
+
+    // The same pattern each way: a line drawn right to left, bottom to
+    // top or up its slope is flipped both ways, so its dashes start where
+    // typst starts them.
+    let flipped = |sp: &str| sp.contains(r#"<a:xfrm flipH="1" flipV="1">"#);
+    let red: Vec<(bool, (f64, f64, f64, f64))> = in_color("C00000")
+        .into_iter()
+        .map(|sp| (flipped(sp), frame_pt(sp)))
+        .collect();
+    assert_eq!(
+        red,
+        [
+            (false, (520.0, 102.0, 250.0, 0.0)),
+            (true, (520.0, 152.0, 250.0, 0.0)),
+            (false, (560.0, 214.0, 0.0, 250.0)),
+            (true, (620.0, 214.0, 0.0, 250.0)),
+            (false, (690.0, 214.0, 200.0, 150.0)),
+            (true, (730.0, 254.0, 200.0, 150.0)),
+        ],
+        "{slide}"
+    );
+    for sp in in_color("C00000") {
+        assert_eq!(dash(sp), "400000/133333 66667/133333", "{sp}");
+    }
+    // A line at 180°: right to left, from 900 pt back to 640 pt.
+    let back = in_color("7030A0")[1];
+    assert!(flipped(back), "{back}");
+    let (x, _, w, h) = frame_pt(back);
+    assert!((x - 640.0).abs() < 0.01 && (w - 260.0).abs() < 0.01 && h == 0.0, "{back}");
+}
+
+#[test]
 fn an_arc_of_a_huge_circle_keeps_the_part_on_the_slide() {
     // A circle 3600 pt across whose arc crosses the slide's bottom-right
     // corner, in a gradient (so a picture): drawn whole it would be too large
