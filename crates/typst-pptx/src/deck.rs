@@ -393,9 +393,10 @@ impl Assets {
                             color: Some(outline.color),
                             dash,
                             cap,
+                            alpha: None,
                         }
                     }),
-                    fill: fill.map(|color| Fill { color: Some(color) }),
+                    fill: fill.map(|color| Fill { color: Some(color), alpha: None }),
                     corner_radius_pt: corner_radius,
                     reversed,
                     paragraphs: vec![],

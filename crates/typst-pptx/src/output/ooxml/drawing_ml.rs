@@ -104,6 +104,31 @@ pub fn solid_fill_rgb(r: u8, g: u8, b: u8) -> Element {
     Element::new(Some(A), "solidFill").with_child(srgb_clr(r, g, b))
 }
 
+/// Create `a:srgbClr` element (RGB color) that is `alpha` opaque, out of
+/// 255 (`a:alpha`); `None` or 255 is opaque.
+#[must_use]
+pub fn srgb_clr_alpha(r: u8, g: u8, b: u8, alpha: Option<u8>) -> Element {
+    match alpha.filter(|&a| a < 255) {
+        Some(a) => srgb_clr(r, g, b).with_child(
+            Element::empty(Some(A), "alpha").with_attr("val", alpha_percent(a)),
+        ),
+        None => srgb_clr(r, g, b),
+    }
+}
+
+/// Create `a:solidFill` element with an RGB color `alpha` opaque, out of
+/// 255; `None` or 255 is opaque.
+#[must_use]
+pub fn solid_fill_rgba(r: u8, g: u8, b: u8, alpha: Option<u8>) -> Element {
+    Element::new(Some(A), "solidFill").with_child(srgb_clr_alpha(r, g, b, alpha))
+}
+
+/// An alpha out of 255 as `ST_PositiveFixedPercentage`: thousandths of a
+/// percent, so 100000 is opaque.
+fn alpha_percent(alpha: u8) -> String {
+    ((u32::from(alpha) * 100_000 + 127) / 255).to_string()
+}
+
 /// Create `a:noFill` element.
 #[must_use]
 pub const fn no_fill() -> Element {
@@ -124,6 +149,19 @@ pub fn ln(width_emu: Emu) -> Element {
 #[must_use]
 pub fn ln_with_fill(width_emu: Emu, r: u8, g: u8, b: u8) -> Element {
     ln(width_emu).with_child(solid_fill_rgb(r, g, b))
+}
+
+/// Create `a:ln` element with a color `alpha` opaque, out of 255; `None`
+/// or 255 is opaque.
+#[must_use]
+pub fn ln_with_fill_alpha(
+    width_emu: Emu,
+    r: u8,
+    g: u8,
+    b: u8,
+    alpha: Option<u8>,
+) -> Element {
+    ln(width_emu).with_child(solid_fill_rgba(r, g, b, alpha))
 }
 
 /// Give a line (`a:ln`, or a table cell's `a:lnL` etc., which already holds
@@ -1107,6 +1145,13 @@ impl TcPrBuilder {
     #[must_use]
     pub fn solid_fill(mut self, r: u8, g: u8, b: u8) -> Self {
         self.fill = Some(solid_fill_rgb(r, g, b));
+        self
+    }
+
+    /// Add solid fill `alpha` opaque, out of 255; `None` or 255 is opaque.
+    #[must_use]
+    pub fn solid_fill_alpha(mut self, r: u8, g: u8, b: u8, alpha: Option<u8>) -> Self {
+        self.fill = Some(solid_fill_rgba(r, g, b, alpha));
         self
     }
 

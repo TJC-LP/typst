@@ -311,6 +311,10 @@ pub struct Stroke {
     /// it to the application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<LineCap>,
+    /// How opaque the line is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
 }
 
 /// A line's dash pattern.
@@ -415,6 +419,10 @@ pub struct Fill {
     /// Fill color (`a:solidFill/a:srgbClr`); `None` emits no fill element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// How opaque the fill is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +481,10 @@ pub struct TableCell {
     /// Cell background (`a:tcPr/a:solidFill`); `None` inherits the table style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Rgb>,
+    /// How opaque the background is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_alpha: Option<u8>,
     /// Vertical anchor (`a:tcPr/@anchor`); `None` omits the attribute (top).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v_align: Option<VAlign>,

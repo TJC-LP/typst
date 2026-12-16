@@ -710,6 +710,7 @@ fn table_cell_from_model(cell: &ModelTableCell) -> TableCell {
     TableCell {
         paragraphs: cell.paragraphs.iter().map(Paragraph::from).collect(),
         fill: cell.fill,
+        fill_alpha: cell.fill_alpha,
         v_align: cell.v_align,
         borders: cell.borders.clone(),
         grid_span: cell.grid_span,

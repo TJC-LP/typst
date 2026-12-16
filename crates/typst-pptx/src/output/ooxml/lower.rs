@@ -1016,7 +1016,7 @@ fn build_cell_props(cell: &TableCell) -> Element {
 
     // Fill color
     if let Some(rgb) = cell.fill {
-        builder = builder.solid_fill(rgb.r, rgb.g, rgb.b);
+        builder = builder.solid_fill_alpha(rgb.r, rgb.g, rgb.b, cell.fill_alpha);
     }
 
     // Borders
@@ -1114,14 +1114,14 @@ pub fn lower_shape(
     if let Some(fill) = &shape.fill
         && let Some(rgb) = fill.color
     {
-        sp_pr = sp_pr.with_child(a::solid_fill_rgb(rgb.r, rgb.g, rgb.b));
+        sp_pr = sp_pr.with_child(a::solid_fill_rgba(rgb.r, rgb.g, rgb.b, fill.alpha));
     }
 
     // Add stroke
     if let Some(stroke) = &shape.stroke {
         let (r, g, b) = stroke.color.map_or((0, 0, 0), |c| (c.r, c.g, c.b));
         sp_pr = sp_pr.with_child(a::with_dash(
-            a::ln_with_fill(pt_to_emu(stroke.width_pt), r, g, b),
+            a::ln_with_fill_alpha(pt_to_emu(stroke.width_pt), r, g, b, stroke.alpha),
             stroke.dash.as_ref(),
             stroke.cap,
         ));
@@ -2678,6 +2678,30 @@ mod tests {
     }
 
     #[test]
+    fn lower_table_writes_a_see_through_cell_fill() {
+        let tbl = Table {
+            frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 100.0, h_pt: 20.0 },
+            grid: vec![vec![TableCell {
+                fill: Some(Rgb { r: 0, g: 0x80, b: 0 }),
+                fill_alpha: Some(51),
+                ..Default::default()
+            }]],
+            col_widths_pt: vec![100.0],
+            row_heights_pt: vec![20.0],
+            ..Default::default()
+        };
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        assert!(
+            xml.contains(
+                r#"<a:solidFill><a:srgbClr val="008000"><a:alpha val="20000"/></a:srgbClr></a:solidFill>"#
+            ),
+            "{xml}"
+        );
+    }
+
+    #[test]
     fn test_lower_table_with_style_id() {
         let tbl = Table {
             frame: Frame { x_pt: 100.0, y_pt: 100.0, w_pt: 400.0, h_pt: 100.0 },
@@ -2732,7 +2756,10 @@ mod tests {
                 color: Some(Rgb { r: 0, g: 0, b: 0 }),
                 ..Stroke::default()
             }),
-            fill: Some(Fill { color: Some(Rgb { r: 255, g: 255, b: 0 }) }),
+            fill: Some(Fill {
+                color: Some(Rgb { r: 255, g: 255, b: 0 }),
+                alpha: None,
+            }),
             corner_radius_pt: None,
             reversed: false,
             paragraphs: None,
@@ -2762,6 +2789,7 @@ mod tests {
                     color: Some(Rgb { r: 0x12, g: 0x34, b: 0x56 }),
                     dash: Some(dash),
                     cap: Some(cap),
+                    alpha: None,
                 }),
                 fill: None,
                 corner_radius_pt: None,
@@ -2794,6 +2822,55 @@ mod tests {
     }
 
     #[test]
+    fn lower_shape_writes_see_through_fills_and_strokes() {
+        let shape = Shape {
+            frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 100.0, h_pt: 50.0 },
+            kind: ShapeKind::Rect,
+            stroke: Some(Stroke {
+                width_pt: 2.0,
+                color: Some(Rgb { r: 0, g: 0, b: 0xff }),
+                alpha: Some(64),
+                ..Stroke::default()
+            }),
+            fill: Some(Fill {
+                color: Some(Rgb { r: 0xff, g: 0, b: 0 }),
+                alpha: Some(128),
+            }),
+            corner_radius_pt: None,
+            reversed: false,
+            paragraphs: None,
+            text_style: None,
+        };
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+        assert!(
+            xml.contains(
+                r#"<a:solidFill><a:srgbClr val="FF0000"><a:alpha val="50196"/></a:srgbClr></a:solidFill><a:ln"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<a:ln w="25400"><a:solidFill><a:srgbClr val="0000FF"><a:alpha val="25098"/></a:srgbClr></a:solidFill></a:ln>"#
+            ),
+            "{xml}"
+        );
+
+        // Opaque, by saying so or not, writes no alpha.
+        let opaque = Shape {
+            fill: Some(Fill {
+                color: Some(Rgb { r: 0xff, g: 0, b: 0 }),
+                alpha: Some(255),
+            }),
+            stroke: None,
+            ..shape
+        };
+        let xml = serialize_fragment(&lower_shape(&opaque, &mut ids, &mut rels));
+        assert!(!xml.contains("a:alpha"), "{xml}");
+    }
+
+    #[test]
     fn lower_shape_flips_a_reversed_line() {
         let lower = |reversed: bool| {
             let shape = Shape {
@@ -2804,6 +2881,7 @@ mod tests {
                     color: Some(Rgb { r: 0, g: 0, b: 0 }),
                     dash: Some(LineDash::Preset(PresetDash::Dash)),
                     cap: Some(LineCap::Flat),
+                    alpha: None,
                 }),
                 fill: None,
                 corner_radius_pt: None,

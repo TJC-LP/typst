@@ -76,6 +76,8 @@ pub struct TextRun {
 pub struct TableCell {
     pub paragraphs: Vec<Paragraph>,
     pub fill: Option<Rgb>,
+    /// How opaque `fill` is, from 0 to 255; `None` is opaque.
+    pub fill_alpha: Option<u8>,
     pub v_align: Option<VAlign>,
     pub borders: Option<CellBorders>,
     /// Columns this cell spans (`gridSpan`). 1 = no span (0 treated identically).
