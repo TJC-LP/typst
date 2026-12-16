@@ -919,3 +919,59 @@ fn a_fraction_in_a_line_takes_the_text_s_size() {
         assert!(run.contains(r#"sz="2000""#), "{run}");
     }
 }
+
+/// The text of each math run (`m:t`) in `xml`, and whether it is normal
+/// text (`m:nor`).
+fn math_runs(xml: &str) -> Vec<(String, bool)> {
+    elements(xml, "m:r")
+        .iter()
+        .map(|run| (math_text(run), run.contains("<m:nor/>")))
+        .collect()
+}
+
+#[test]
+fn operators_beside_text_or_at_a_start_keep_typst_s_spaces() {
+    // An operator beside quoted text (a unit) is normal text with the
+    // spaces typst puts around it: medium ones around a binary operator,
+    // thick ones around a relation. A relation at the start of the
+    // equation is spaced on its right only, as typst spaces it.
+    let deck = deck("Water $= 18 \"g\" times 16 = 288 \"g\"$ here.");
+    let runs = math_runs(&equation(&deck));
+    assert_eq!(
+        runs,
+        [
+            ("=\u{2005}".to_string(), true),
+            ("18".into(), false),
+            (" g".into(), true),
+            ("\u{205F}×\u{205F}".into(), true),
+            ("16".into(), false),
+            ("=".into(), false),
+            ("288".into(), false),
+            (" g".into(), true),
+        ]
+    );
+    // Readers without Office Math read the spaces too.
+    let slide = deck.slide(1);
+    assert!(texts(&slide).contains("= 18 g × 16 = 288 g"), "{slide}");
+
+    // Between words, and a relation after another or in a row's alignment
+    // point: spaced as typst spaces it.
+    let math = equation(&self::deck(
+        "$ \"posterior odds\" = \"likelihood ratio\" times \"prior odds\" $",
+    ));
+    let runs = math_runs(&math);
+    assert_eq!(runs[1], ("\u{2005}=\u{2005}".to_string(), true), "{math}");
+    assert_eq!(runs[3], ("\u{205F}×\u{205F}".to_string(), true), "{math}");
+    let math = equation(&self::deck("$ a &= b \\ &= c + \"d\" $"));
+    let runs = math_runs(&math);
+    let equals: Vec<_> = runs.iter().filter(|(t, _)| t.contains('=')).collect();
+    assert_eq!(equals, [&("=".to_string(), false), &("=".to_string(), false)], "{math}");
+    assert!(runs.contains(&("\u{205F}+\u{205F}".to_string(), true)), "{math}");
+
+    // Between operands, and a sign: `PowerPoint` spaces them as typst
+    // does, so they stay math.
+    for body in ["$3 times 4 = 12$", "$-x + y$", "$a <= b$", "$f(x) = -1$"] {
+        let math = equation(&self::deck(body));
+        assert!(!math.contains("<m:nor/>"), "{body}: {math}");
+    }
+}

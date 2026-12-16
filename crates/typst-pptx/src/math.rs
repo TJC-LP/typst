@@ -79,6 +79,7 @@ pub fn convert(equation: &Packed<EquationElem>) -> Result<Omml, String> {
         Rows::One(nodes) => unaligned(nodes),
         Rows::Many(rows) => vec![Node::EqArr(rows)],
     };
+    let nodes = spaced_operators(nodes);
     let mut math = Element::new(Some("m"), "oMath");
     for node in &nodes {
         math = math.with_child(node.omml());
@@ -139,6 +140,11 @@ enum Node {
     /// Text: `plain` keeps its letters upright (`m:sty="p"`); `spaced`:
     /// quoted text, which keeps the spaces around it.
     Run { text: String, plain: bool, spaced: bool },
+    /// An operator set as normal text, with the spaces typst puts on its
+    /// `left` and `right` (thick ones around a relation, else medium), where
+    /// `PowerPoint` may set it tighter: beside quoted text, or a relation at
+    /// the start of a row (see [`spaced_operators`]).
+    Op { text: String, left: bool, right: bool, thick: bool },
     /// A space in the source, until the row settles whether it shows.
     Space,
     /// A fraction: `kind` is OMML's `bar`, `skw`, `lin` or `noBar`;
@@ -761,6 +767,83 @@ fn spaces(nodes: Vec<Node>) -> Vec<Node> {
     out
 }
 
+/// A medium mathematical space: typst's 4/18 em around a binary operator.
+const MEDIUM: char = '\u{205F}';
+/// A four-per-em space: about typst's 5/18 em around a relation.
+const THICK: char = '\u{2005}';
+
+/// The math class of a run that is one operator: a binary operator (or
+/// one that may be), or a relation.
+fn operator_class(node: &Node) -> Option<MathClass> {
+    let Node::Run { text, plain: false, spaced: false } = node else {
+        return None;
+    };
+    let class = default_math_class(single(text)?)?;
+    matches!(class, MathClass::Binary | MathClass::Vary | MathClass::Relation)
+        .then_some(class)
+}
+
+/// Gives an operator the spaces typst puts around it, as normal text,
+/// where `PowerPoint` may set it tighter: one beside quoted text (a unit, a
+/// word), and a relation at the start of a row, which typst spaces on its
+/// right. Elsewhere `PowerPoint` spaces operators as typst does. Rows at
+/// the equation's own size only: typst doesn't space operators in scripts
+/// or in a fraction's parts in a line.
+fn spaced_operators(nodes: Vec<Node>) -> Vec<Node> {
+    // Whether a node is one an operator spaces itself from: an operand,
+    // not an operator, punctuation or a delimiter it touches.
+    let operand = |node: Option<&Node>, opening: bool| match node {
+        None | Some(Node::Op { .. }) => false,
+        Some(node @ Node::Run { text, .. }) => {
+            operator_class(node).is_none()
+                && !single(text).is_some_and(|c| {
+                    matches!(
+                        default_math_class(c),
+                        Some(MathClass::Punctuation | MathClass::Large)
+                    ) || (opening
+                        && matches!(default_math_class(c), Some(MathClass::Opening)))
+                        || (!opening
+                            && matches!(default_math_class(c), Some(MathClass::Closing)))
+                })
+        }
+        Some(_) => true,
+    };
+    let quoted =
+        |node: Option<&Node>| matches!(node, Some(Node::Run { spaced: true, .. }));
+    let nodes: Vec<Node> = nodes.into_iter().map(Node::spaced_operators).collect();
+    // Alignment points are no operands, but stand between none either.
+    let shown: Vec<usize> = (0..nodes.len())
+        .filter(|&i| !matches!(nodes[i], Node::Align | Node::Space))
+        .collect();
+    let mut out = nodes.clone();
+    for (k, &i) in shown.iter().enumerate() {
+        let Some(class) = operator_class(&nodes[i]) else { continue };
+        let before = k.checked_sub(1).map(|k| &nodes[shown[k]]);
+        let after = shown.get(k + 1).map(|&k| &nodes[k]);
+        // Right after an alignment point, typst spaces an operator on both
+        // sides, as `PowerPoint` does in an array's rows.
+        let aligned = i > 0 && matches!(nodes[i - 1], Node::Align);
+        let left = aligned || operand(before, true);
+        let right = operand(after, false);
+        // A sign (`+` or `-` with no operand before it) typst sets tight.
+        if class == MathClass::Vary && !left {
+            continue;
+        }
+        let start = before.is_none() && !aligned;
+        if (quoted(before) || quoted(after) || (start && right))
+            && let Node::Run { text, .. } = &nodes[i]
+        {
+            out[i] = Node::Op {
+                text: text.clone(),
+                left,
+                right,
+                thick: class == MathClass::Relation,
+            };
+        }
+    }
+    out
+}
+
 /// Horizontal spacing as a space character of about its width.
 fn spacing(amount: &Spacing) -> Option<Node> {
     let Spacing::Rel(rel) = amount else { return None };
@@ -867,6 +950,24 @@ fn arg(name: &'static str, nodes: &[Node]) -> Element {
 }
 
 impl Node {
+    /// The node with [`spaced_operators`] in the rows inside it at its own
+    /// size: an array's rows, a delimiter's content, what an operator
+    /// applies to.
+    fn spaced_operators(self) -> Self {
+        match self {
+            Self::EqArr(rows) => {
+                Self::EqArr(rows.into_iter().map(spaced_operators).collect())
+            }
+            Self::Delim { open, close, body } => {
+                Self::Delim { open, close, body: spaced_operators(body) }
+            }
+            Self::Nary { chr, sub, sup, under, body } => {
+                Self::Nary { chr, sub, sup, under, body: spaced_operators(body) }
+            }
+            node => node,
+        }
+    }
+
     fn omml(&self) -> Element {
         match self {
             Self::Run { text, plain, .. } => {
@@ -881,6 +982,22 @@ impl Node {
                 }
                 r.with_child(Element::empty(Some("a"), "rPr"))
                     .with_child(m("t").with_text(text.clone()))
+            }
+            Self::Op { text, left, right, thick } => {
+                let space = if *thick { THICK } else { MEDIUM };
+                let mut spaced = String::new();
+                if *left {
+                    spaced.push(space);
+                }
+                spaced.push_str(text);
+                if *right {
+                    spaced.push(space);
+                }
+                // Normal text keeps its spaces and adds none of its own.
+                m("r")
+                    .with_child(m("rPr").with_child(Element::empty(Some("m"), "nor")))
+                    .with_child(Element::empty(Some("a"), "rPr"))
+                    .with_child(m("t").with_text(spaced))
             }
             Self::Align => m("r")
                 .with_child(Element::empty(Some("a"), "rPr"))
@@ -1047,7 +1164,7 @@ impl Node {
             }
         };
         match self {
-            Self::Run { text, .. } => out.push_str(text),
+            Self::Run { text, .. } | Self::Op { text, .. } => out.push_str(text),
             Self::Align | Self::Space => {}
             Self::Frac { num, den, kind, .. } => {
                 all(num, out);
@@ -1123,6 +1240,15 @@ impl Node {
                     out.push(" ");
                 } else {
                     out.push(text);
+                }
+            }
+            Self::Op { text, left, right, .. } => {
+                if *left {
+                    out.push(" ");
+                }
+                out.push(text);
+                if *right {
+                    out.push(" ");
                 }
             }
             Self::Align | Self::Space => {}
