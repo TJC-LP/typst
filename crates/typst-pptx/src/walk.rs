@@ -2041,9 +2041,7 @@ impl Walker {
             return Err(why);
         }
         // Cut by a clip around it, it stays a picture cut as typst cuts it.
-        let size = group.frame.size();
-        let frame = Rect::new(0.0, 0.0, size.x.to_pt(), size.y.to_pt());
-        if self.clipped(transformed_rect(frame, ts)) {
+        if self.clipped(drawn_bounds(&group.frame, ts)) {
             return Err("it is in a clipped frame");
         }
         Ok(turn)
@@ -3805,6 +3803,58 @@ fn equation_number(texts: &[(usize, Rect, bool, Drawn)]) -> BTreeSet<usize> {
 /// Whether `c` is a combining mark (an accent typst draws over a base).
 fn is_combining(c: char) -> bool {
     matches!(c, '\u{300}'..='\u{36f}' | '\u{20d0}'..='\u{20ff}')
+}
+
+/// The box around a frame drawn at `ts` and all it draws, past its edges
+/// too (but not past a clip in it).
+fn drawn_bounds(frame: &Frame, ts: Transform) -> Rect {
+    let size = frame.size();
+    let mut bounds =
+        transformed_rect(Rect::new(0.0, 0.0, size.x.to_pt(), size.y.to_pt()), ts);
+    for (pos, item) in frame.items() {
+        let drawn = match item {
+            FrameItem::Group(group) => {
+                let ts = ts
+                    .pre_concat(Transform::translate(pos.x, pos.y))
+                    .pre_concat(group.transform);
+                match &group.clip {
+                    Some(clip) => {
+                        let b = clip.bbox(None);
+                        transformed_rect(
+                            Rect::new(
+                                b.min.x.to_pt(),
+                                b.min.y.to_pt(),
+                                (b.max.x - b.min.x).to_pt(),
+                                (b.max.y - b.min.y).to_pt(),
+                            ),
+                            ts,
+                        )
+                    }
+                    None => drawn_bounds(&group.frame, ts),
+                }
+            }
+            FrameItem::Text(text) => glyph_extent(text, *pos, ts),
+            FrameItem::Shape(shape, _) => {
+                let b = shape.bbox(true);
+                transformed_rect(
+                    Rect::new(
+                        (pos.x + b.min.x).to_pt(),
+                        (pos.y + b.min.y).to_pt(),
+                        (b.max.x - b.min.x).to_pt(),
+                        (b.max.y - b.min.y).to_pt(),
+                    ),
+                    ts,
+                )
+            }
+            FrameItem::Image(_, size, _) => transformed_rect(
+                Rect::new(pos.x.to_pt(), pos.y.to_pt(), size.x.to_pt(), size.y.to_pt()),
+                ts,
+            ),
+            FrameItem::Link(..) | FrameItem::Tag(_) => continue,
+        };
+        bounds = bounds.union(drawn);
+    }
+    bounds
 }
 
 /// Where a text item's glyphs are on the page: across its advance, and

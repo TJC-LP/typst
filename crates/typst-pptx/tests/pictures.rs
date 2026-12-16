@@ -481,17 +481,22 @@ fn turned_content_cut_by_a_clip_stays_cut() {
         .expect("the turned rectangle inside the box");
     assert!(rot(&inside), "{inside}");
 
-    // A turned frame that fits its clipped box but draws past it: turned,
-    // and the clip it ignores is reported.
+    // A turned frame that fits its clipped box but draws past it: a
+    // picture cut to the box too.
     let spill = shapes(&slide)
         .into_iter()
-        .find(|sp| sp.contains(r#"<a:srgbClr val="C00000"/>"#))
-        .expect("the spilling bar");
-    assert!(rot(&spill), "{spill}");
-    assert!(
-        issues
-            .iter()
-            .any(|i| { i.message.contains("a shape reaches outside a clipped frame") }),
-        "{issues:?}"
-    );
+        .find(|sp| sp.contains(r#"<a:srgbClr val="C00000"/>"#));
+    assert!(spill.is_none(), "{slide}");
+    let cut = pictures.iter().map(|p| frame_pt(p)).find(|&(x, y, w, h)| {
+        x >= 399.5 && y >= 299.5 && x + w <= 520.5 && y + h <= 420.5
+    });
+    assert!(cut.is_some(), "{pictures:?}");
+    let pictured = issues
+        .iter()
+        .filter(|i| {
+            i.message
+                .contains("can't be turned in the deck (it is in a clipped frame)")
+        })
+        .count();
+    assert_eq!(pictured, 3, "{issues:?}");
 }

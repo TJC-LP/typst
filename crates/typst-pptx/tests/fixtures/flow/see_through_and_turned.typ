@@ -81,7 +81,7 @@
 #place(dx: 100pt, dy: 300pt, box(clip: true, width: 160pt, height: 120pt, fill: yellow,
   pad(30pt, rotate(20deg, rect(width: 100pt, height: 40pt, fill: green)))))
 
-// A turned frame inside its box that draws past it.
+// A turned frame inside its box that draws past it: cut too.
 #place(dx: 400pt, dy: 300pt, box(clip: true, width: 120pt, height: 120pt, fill: yellow,
   pad(50pt, rotate(30deg, box(width: 20pt, height: 20pt,
     place(rect(width: 200pt, height: 10pt, fill: red)))))))
