@@ -90,6 +90,11 @@
 //! on one page joined by a blank line. A slide whose table continues on
 //! more slides has its notes on the first.
 //!
+//! [`PptxOptions::pages`] exports some of the pages, as `typst compile
+//! --pages` does for a PDF: each page it selects becomes its slides, in the
+//! document's order, with its notes. A link to a page left out keeps its
+//! text without the link, and the report says so.
+//!
 //! A deck template package can stamp its version on the document, a string
 //! `metadata` labelled `pptx:package-version`. When it isn't the version
 //! this exporter reads its labels as ([`PACKAGE_VERSION`]), the report says
@@ -150,6 +155,7 @@ use typst::diag::{At, SourceResult, StrResult, Warned};
 use typst::ecow::{EcoVec, eco_format};
 use typst::foundations::{Bytes, Label, Selector, Value};
 use typst::introspection::{Introspector, MetadataElem};
+use typst::layout::PageRanges;
 use typst::syntax::Span;
 use typst::utils::PicoStr;
 use typst_layout::PagedDocument;
@@ -172,11 +178,21 @@ pub struct PptxOptions {
     /// Pixels per pt for what is drawn as a picture (curves, gradients, SVG
     /// images). The default is 192 dpi.
     pub pixel_per_pt: f64,
+    /// The pages to export, as `typst compile --pages` selects them for a
+    /// PDF; `None` exports every page. Each selected page becomes its
+    /// slides, in the document's order. A link to a page left out goes
+    /// nowhere, so it is left off, as a link to a page the document doesn't
+    /// have is; speaker notes go with their page.
+    pub pages: Option<PageRanges>,
 }
 
 impl Default for PptxOptions {
     fn default() -> Self {
-        Self { timestamp: None, pixel_per_pt: 192.0 / 72.0 }
+        Self {
+            timestamp: None,
+            pixel_per_pt: 192.0 / 72.0,
+            pages: None,
+        }
     }
 }
 
@@ -244,8 +260,20 @@ fn build(
     options: &PptxOptions,
 ) -> Result<(DeckModel, Report, Option<TemplateArtifacts>), Error> {
     let (artifacts, leave_art, why) = template_artifacts(document)?;
-    let mut pages =
-        walk::read(document, options.pixel_per_pt, artifacts.is_some(), leave_art);
+    let mut pages = walk::read(
+        document,
+        options.pixel_per_pt,
+        artifacts.is_some(),
+        leave_art,
+        options.pages.as_ref(),
+    );
+    if pages.is_empty() {
+        let count = document.pages().len();
+        return Err(Error(format!(
+            "the page ranges select none of the document's {count} page{}",
+            if count == 1 { "" } else { "s" }
+        )));
+    }
     let mut notes = notes::read(document);
     for page in &mut pages {
         page.notes = notes.remove(&page.number);
@@ -2245,6 +2273,162 @@ mod tests {
         assert_eq!(to(&jumps[1], "Section"), [3], "{jumps:?}");
         assert_eq!(to(&jumps[2], "Section"), [2], "{jumps:?}");
         assert!(to(&jumps[2], "Figure").is_empty(), "{jumps:?}");
+    }
+
+    /// Page ranges of these (start, end) page numbers, `None` for open.
+    fn ranges(list: &[(Option<usize>, Option<usize>)]) -> PageRanges {
+        let page = |n: Option<usize>| n.and_then(std::num::NonZeroUsize::new);
+        PageRanges::new(list.iter().map(|&(a, b)| page(a)..=page(b)).collect())
+    }
+
+    /// Five pages: an outline, then a heading on each page with a note,
+    /// and references between pages 3 and 5.
+    const FIVE_PAGES: &str = "#set page(width: 960pt, height: 540pt)\n\
+         #set text(font: \"DejaVu Sans Mono\")\n\
+         #set heading(numbering: \"1.\")\n\
+         #outline()\n#pagebreak()\n\
+         = Alpha <a>\n#metadata((t: \"Note\", v: \"Note two\")) <pdfpc>\n#pagebreak()\n\
+         = Bravo <b>\nOn to @d.\n#metadata((t: \"Note\", v: \"Note three\")) <pdfpc>\n#pagebreak()\n\
+         = Charlie <c>\n#metadata((t: \"Note\", v: \"Note four\")) <pdfpc>\n#pagebreak()\n\
+         = Delta <d>\nBack to @b.\n#metadata((t: \"Note\", v: \"Note five\")) <pdfpc>\n";
+
+    #[test]
+    fn the_selected_pages_become_the_slides_in_order() {
+        // Pages 5, 3 and 1, asked for in that order, are slides 1 to 3 in
+        // the document's order, each with its page's notes.
+        let document = compile(FIVE_PAGES);
+        let options = PptxOptions {
+            timestamp: Some("2026-01-01T00:00:00Z".into()),
+            pages: Some(ranges(&[
+                (Some(5), Some(5)),
+                (Some(3), Some(3)),
+                (None, Some(1)),
+            ])),
+            ..PptxOptions::default()
+        };
+        let pptx = pptx(&document, &options).unwrap();
+        assert_eq!(slides(&pptx.bytes).len(), 3);
+        let slide =
+            |k: usize| part(&pptx.bytes, &format!("ppt/slides/slide{k}.xml")).unwrap();
+        assert!(slide(1).contains("Contents"), "{}", slide(1));
+        assert!(
+            slide(2).contains("Bravo") && !slide(2).contains("Alpha"),
+            "{}",
+            slide(2)
+        );
+        assert!(
+            slide(3).contains("Delta") && !slide(3).contains("Charlie"),
+            "{}",
+            slide(3)
+        );
+        let notes =
+            |k: usize| part(&pptx.bytes, &format!("ppt/notesSlides/notesSlide{k}.xml"));
+        let rels = |k: usize| {
+            part(&pptx.bytes, &format!("ppt/slides/_rels/slide{k}.xml.rels")).unwrap()
+        };
+        assert!(!rels(1).contains("notesSlide"), "{}", rels(1));
+        assert!(rels(2).contains("notesSlide1.xml"), "{}", rels(2));
+        assert!(rels(3).contains("notesSlide2.xml"), "{}", rels(3));
+        assert!(notes(1).unwrap().contains("<a:t>Note three</a:t>"));
+        assert!(notes(2).unwrap().contains("<a:t>Note five</a:t>"));
+        assert!(notes(3).is_none());
+        // What the report says is said of the slides the deck has.
+        assert!(
+            pptx.report.slides.iter().map(|s| s.slide).eq(1..=3),
+            "{:?}",
+            pptx.report.slides
+        );
+        assert!(pptx.report.issues.iter().all(|i| (1..=3).contains(&i.slide)));
+    }
+
+    #[test]
+    fn a_selected_page_is_the_slide_the_whole_deck_has() {
+        // Without links, a page's slide is the same with or without the
+        // pages around it (only the shapes' ids, counted across the deck,
+        // differ in the file).
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             = One\nFirst page.\n#pagebreak()\n\
+             = Two\n#rect(width: 40pt, fill: red)\n- a list\n#pagebreak()\n\
+             = Three\nLast page.\n",
+        );
+        let one = PptxOptions {
+            pages: Some(ranges(&[(Some(2), Some(2))])),
+            ..PptxOptions::default()
+        };
+        let (all, _) = deck(&document, &PptxOptions::default()).unwrap();
+        let (one, _) = deck(&document, &one).unwrap();
+        assert_eq!(one.slides.len(), 1);
+        assert_eq!(one.slides[0], all.slides[1]);
+        assert!(!one.slides[0].items.is_empty());
+    }
+
+    #[test]
+    fn links_to_pages_left_out_are_left_off() {
+        // Pages 1, 3 and 5: the outline's entries for pages 3 and 5 jump
+        // to slides 2 and 3, those for pages 2 and 4 are left off with a
+        // warning; the references between pages 3 and 5 jump.
+        let document = compile(FIVE_PAGES);
+        let options = PptxOptions {
+            pages: Some(ranges(&[
+                (Some(1), Some(1)),
+                (Some(3), Some(3)),
+                (Some(5), None),
+            ])),
+            ..PptxOptions::default()
+        };
+        let (model, report) = deck(&document, &options).unwrap();
+        let jumps = slide_jumps(&model);
+        let to = |slide: &[(String, usize)], text: &str| -> Vec<usize> {
+            slide
+                .iter()
+                .filter(|(t, _)| t.contains(text))
+                .map(|(_, s)| *s)
+                .collect()
+        };
+        assert_eq!(jumps.len(), 3, "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Bravo"), [2], "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Delta"), [3], "{jumps:?}");
+        assert!(to(&jumps[0], "Alpha").is_empty(), "{jumps:?}");
+        assert!(to(&jumps[0], "Charlie").is_empty(), "{jumps:?}");
+        assert!(jumps[0].iter().all(|(_, s)| [2, 3].contains(s)), "{jumps:?}");
+        assert_eq!(to(&jumps[1], "Section"), [3], "{jumps:?}");
+        assert_eq!(to(&jumps[2], "Section"), [2], "{jumps:?}");
+
+        let links: Vec<&Issue> =
+            report.issues.iter().filter(|i| i.kind == IssueKind::Link).collect();
+        assert!(links.iter().all(|i| i.slide == 1), "{links:?}");
+        for page in [2, 4] {
+            assert!(
+                links.iter().any(|i| i
+                    .message
+                    .contains(&format!("links to page {page}, which isn't exported"))),
+                "{links:?}"
+            );
+        }
+        assert!(links.iter().all(|i| !i.message.contains("page 3")), "{links:?}");
+
+        // Every page exported: no link is left off.
+        let (_, report) = deck(&document, &PptxOptions::default()).unwrap();
+        assert!(
+            report.issues.iter().all(|i| i.kind != IssueKind::Link),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn pages_that_select_no_page_are_an_error() {
+        let document = compile(SLIDE);
+        let options = PptxOptions {
+            pages: Some(ranges(&[(Some(2), None)])),
+            ..PptxOptions::default()
+        };
+        let err = pptx(&document, &options).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "writing the deck failed: the page ranges select none of the document's 1 page"
+        );
     }
 
     #[test]

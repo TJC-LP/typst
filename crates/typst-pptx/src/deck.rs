@@ -77,8 +77,9 @@ pub(crate) fn build(
     });
     let mut assets = Assets::default();
     let mut slides: Vec<DeckSlide> = vec![];
-    // Each page's first slide, by page number from 1.
-    let mut first_slides: Vec<usize> = vec![];
+    // Each page's first slide, by page number from 1: `None` for a page
+    // that isn't exported.
+    let mut first_slides: Vec<Option<usize>> = vec![];
     let fitted = crate::output::pptx::templates::slide_size(size);
     let mut size_noted = false;
     for page in pages {
@@ -331,7 +332,10 @@ pub(crate) fn build(
         // The page's first slide, now that pages before it may have
         // continued on more slides than one.
         let first = slides.len() + 1;
-        first_slides.push(first);
+        if first_slides.len() < page.number {
+            first_slides.resize(page.number, None);
+        }
+        first_slides[page.number - 1] = Some(first);
         for issue in &mut issues {
             issue.slide = first;
         }
@@ -2657,14 +2661,15 @@ fn link_target(url: &str) -> String {
 /// Points each link to a page, which names the page's number while the
 /// pages are read, at the page's first slide (`first_slides`, by page): a
 /// page may continue on more slides than one. A link to a page without a
-/// slide is left off, and so is one to the slide the link is on: a jump
-/// there goes nowhere, and the text looks the same without it.
-fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
+/// slide (one the document doesn't have, or one not exported) is left off,
+/// and so is one to the slide the link is on: a jump there goes nowhere,
+/// and the text looks the same without it.
+fn link_slides(slides: &mut [DeckSlide], first_slides: &[Option<usize>]) {
     for (index, slide) in slides.iter_mut().enumerate() {
         let relink_to = |link: &mut Option<Hyperlink>| {
             if let Some(Hyperlink::Slide { slide: target }) = link {
                 match target.checked_sub(1).and_then(|page| first_slides.get(page)) {
-                    Some(&first) if first != index + 1 => *target = first,
+                    Some(&Some(first)) if first != index + 1 => *target = first,
                     _ => *link = None,
                 }
             }
@@ -2882,7 +2887,7 @@ mod tests {
                 ..DeckSlide::default()
             },
         ];
-        link_slides(&mut slides, &[1, 2, 4]);
+        link_slides(&mut slides, &[Some(1), Some(2), Some(4)]);
         let expected = [
             Some(Hyperlink::Slide { slide: 4 }),
             Some(Hyperlink::Slide { slide: 1 }),
@@ -2928,7 +2933,7 @@ mod tests {
                 ..DeckSlide::default()
             },
         ];
-        link_slides(&mut slides, &[1, 2, 4]);
+        link_slides(&mut slides, &[Some(1), Some(2), Some(4)]);
         let link = |item: &DeckItem| match item {
             DeckItem::Shape { link, .. } => link.clone(),
             DeckItem::Group { items } => match &items[0] {
@@ -2957,7 +2962,7 @@ mod tests {
                 ..DeckSlide::default()
             },
         ];
-        link_slides(&mut slides, &[1, 2, 4]);
+        link_slides(&mut slides, &[Some(1), Some(2), Some(4)]);
         let items = &slides[1].items;
         assert_eq!(items.len(), 2, "{items:?}");
         assert_eq!(link(&items[0]), Some(Hyperlink::Slide { slide: 4 }));
@@ -2965,6 +2970,27 @@ mod tests {
         let DeckItem::Group { items: group } = &items[1] else { panic!("{items:?}") };
         assert_eq!(group.len(), 1, "{group:?}");
         assert_eq!(link(&group[0]), None);
+
+        // Pages 1 and 3 exported, page 2 not: a link to page 3 goes to its
+        // slide, the second; one to page 2 is left off, its area with it.
+        let mut slides = vec![
+            DeckSlide {
+                items: vec![
+                    shape(3),
+                    shape(2),
+                    link_area(rect, &Link::Page(2)),
+                    link_area(rect, &Link::Page(3)),
+                ],
+                ..DeckSlide::default()
+            },
+            DeckSlide::default(),
+        ];
+        link_slides(&mut slides, &[Some(1), None, Some(2)]);
+        let items = &slides[0].items;
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(link(&items[0]), Some(Hyperlink::Slide { slide: 2 }));
+        assert_eq!(link(&items[1]), None);
+        assert_eq!(link(&items[2]), Some(Hyperlink::Slide { slide: 2 }));
     }
 
     fn style(size: f64, bold: bool) -> RunStyle {

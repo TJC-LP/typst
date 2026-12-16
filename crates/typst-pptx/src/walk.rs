@@ -23,13 +23,14 @@
 //! picture's preview (see [`crate::media`]): its rectangle is the picture's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use typst::foundations::{Content, Packed, Smart};
 use typst::introspection::{Introspector, Location, Tag};
 use typst::layout::{
-    Abs, Angle, Frame, FrameItem, GroupItem, HAlignment, Length, PlaceElem, Point, Rel,
-    Sides, Sizing, TrackSizings, Transform, VAlignment,
+    Abs, Angle, Frame, FrameItem, GroupItem, HAlignment, Length, PageRanges, PlaceElem,
+    Point, Rel, Sides, Sizing, TrackSizings, Transform, VAlignment,
 };
 use typst::math::EquationElem;
 use typst::model::{
@@ -486,15 +487,20 @@ fn unturnable(items: &[(Point, FrameItem)]) -> Option<&'static str> {
     None
 }
 
-/// Reads every page. `templated`: the document carries its template, so
-/// slides go on the layouts their labels name; `leave_art`: the template's
-/// master and layouts have the art the deck template draws, which is left
-/// out.
+/// Reads the pages `exported` selects, or every page. `templated`: the
+/// document carries its template, so slides go on the layouts their labels
+/// name; `leave_art`: the template's master and layouts have the art the
+/// deck template draws, which is left out.
+///
+/// Every page is walked, for what a page takes from the others (a face's
+/// metrics, a tag that opens on one page and closes on another), and only
+/// the selected ones are returned.
 pub(crate) fn read(
     document: &PagedDocument,
     pixel_per_pt: f64,
     templated: bool,
     leave_art: bool,
+    exported: Option<&PageRanges>,
 ) -> Vec<PageRead> {
     let mut walker = Walker {
         pixel_per_pt,
@@ -502,13 +508,23 @@ pub(crate) fn read(
         leave_art: templated && leave_art,
         introspector: Some(document.introspector().clone()),
         page_count: document.pages().len(),
+        exported: exported.cloned(),
         marker_dests: marker_dests(document.pages()),
         ..Walker::default()
     };
     for (index, page) in document.pages().iter().enumerate() {
         walker.page(index + 1, page);
     }
-    walker.finish()
+    let mut pages = walker.finish();
+    if let Some(ranges) = exported {
+        pages.retain(|page| exports(ranges, page.number));
+    }
+    pages
+}
+
+/// Whether `ranges` select the page with this number.
+fn exports(ranges: &PageRanges, page: usize) -> bool {
+    NonZeroUsize::new(page).is_some_and(|page| ranges.includes_page(page))
 }
 
 /// Where each link marker on `pages` goes. Typst links what it lays out
@@ -874,6 +890,9 @@ struct Walker {
     introspector: Option<Arc<PagedIntrospector>>,
     /// How many pages the document has.
     page_count: usize,
+    /// The pages exported, when not all are: a link to another goes
+    /// nowhere in the deck.
+    exported: Option<PageRanges>,
     /// Where each link marker goes (see [`marker_dests`]).
     marker_dests: HashMap<Location, Destination>,
     /// The document carries its template: read layout labels.
@@ -2368,6 +2387,18 @@ impl Walker {
                 IssueKind::Link,
                 format!(
                     "{:?} links to a place in the document no page shows; the deck keeps the text without the link",
+                    clip_text(&text.text)
+                ),
+            );
+        }
+        if let Some((Some(Link::Page(page)), location)) = marks.link
+            && self.exported.as_ref().is_some_and(|ranges| !exports(ranges, page))
+            && self.once(IssueKind::Link, location)
+        {
+            self.issue(
+                IssueKind::Link,
+                format!(
+                    "{:?} links to page {page}, which isn't exported; the deck keeps the text without the link",
                     clip_text(&text.text)
                 ),
             );

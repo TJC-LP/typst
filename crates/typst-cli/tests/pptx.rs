@@ -148,6 +148,84 @@ fn test_compile_pptx_warnings() {
     assert!(!stderr.contains("PowerPoint"), "{stderr}");
 }
 
+/// An outline, then four pages with a heading each, the fourth page with
+/// a speaker note.
+const FIVE_PAGES: &str = "\
+#set page(width: 960pt, height: 540pt, margin: 36pt)
+#outline()
+#pagebreak()
+= Pagetwo
+#pagebreak()
+= Pagethree
+#pagebreak()
+= Pagefour
+#metadata((t: \"Note\", v: \"Fourthnote\")) <pdfpc>
+#pagebreak()
+= Pagefive
+";
+
+#[test]
+fn test_compile_pptx_pages() {
+    let project = Project::new();
+    let source = project.write("deck.typ", FIVE_PAGES);
+    let deck = project.path("deck.pptx");
+
+    // Pages 2, 4 and 5 are three slides; the note of page 4 is the deck's
+    // one note.
+    let run = typst(&["compile", "--pages", "2,4-5"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stderr.contains("--pages"), "{stderr}");
+    assert!(!stderr.contains("link left off"), "{stderr}");
+    assert!(stderr.contains("slides 1, 2 and 3:"), "{stderr}");
+    let parts = String::from_utf8_lossy(&std::fs::read(&deck).unwrap()).into_owned();
+    assert!(parts.contains("ppt/slides/slide3.xml"));
+    assert!(!parts.contains("ppt/slides/slide4.xml"));
+    assert!(parts.contains("ppt/notesSlides/notesSlide1.xml"));
+    assert!(!parts.contains("ppt/notesSlides/notesSlide2.xml"));
+
+    // The outline's entries for pages left out are left off, with a
+    // warning.
+    let run = typst(&["compile", "--pages", "1,3"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(
+            "warning: PowerPoint export, slide 1: link left off; the text stays"
+        ),
+        "{stderr}"
+    );
+    for page in [2, 4, 5] {
+        assert!(
+            stderr.contains(&format!("links to page {page}, which isn't exported")),
+            "{stderr}"
+        );
+    }
+    assert!(!stderr.contains("links to page 3"), "{stderr}");
+
+    // Pages the document doesn't have: no deck.
+    let run = typst(&["compile", "--pages", "6-"])
+        .arg(&source)
+        .arg(project.path("none.pptx"))
+        .output()
+        .unwrap();
+    assert_exit(&run, 1);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("the page ranges select none of the document's 5 pages"),
+        "{stderr}"
+    );
+    assert!(!project.path("none.pptx").exists());
+}
+
 #[test]
 fn test_pptx_export_and_report() {
     let project = Project::new();
