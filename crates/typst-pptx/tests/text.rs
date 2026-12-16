@@ -200,6 +200,67 @@ fn links_inside_the_document_jump_to_slides() {
     assert!(!deck.slide(2).contains("<a:hlinkClick"), "{}", deck.slide(2));
 }
 
+/// An outline's entries and references jump to the slide their target is
+/// on; a reference to a figure on its own slide doesn't jump.
+#[test]
+fn outline_entries_and_references_jump_to_slides() {
+    const SLIDE_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+    const JUMP: &str = r#"action="ppaction://hlinksldjump""#;
+    let deck = deck_fixture("flow/outline_links.typ");
+    assert!(
+        deck.report
+            .issues
+            .iter()
+            .all(|i| i.kind != typst_pptx::IssueKind::Link),
+        "{:?}",
+        deck.report.issues
+    );
+
+    for (n, links) in [
+        (
+            1,
+            &[
+                ("Background", "slide2.xml"),
+                ("Results", "slide3.xml"),
+                ("Next steps", "slide4.xml"),
+            ][..],
+        ),
+        (2, &[("Section\u{a0}2", "slide3.xml"), ("Figure\u{a0}1", "slide3.xml")][..]),
+        (3, &[("Section\u{a0}1", "slide2.xml")][..]),
+        (4, &[("Section\u{a0}2", "slide3.xml")][..]),
+    ] {
+        let slide = deck.slide(n);
+        let rels = deck.slide_rels(n);
+        assert!(!rels.contains("TargetMode"), "slide {n}: {rels}");
+        for (text, target) in links {
+            let (id, kind) = rel_to(&rels, target);
+            assert_eq!(kind, SLIDE_REL, "{rels}");
+            let runs: Vec<String> = elements(&slide, "a:r")
+                .into_iter()
+                .filter(|r| texts(r).contains(text))
+                .collect();
+            assert!(!runs.is_empty(), "slide {n}, {text:?}: {slide}");
+            for run in runs {
+                assert!(
+                    run.contains(&format!(r#"<a:hlinkClick r:id="{id}" {JUMP}>"#)),
+                    "slide {n}, {text:?}: {run}"
+                );
+            }
+        }
+    }
+    // The figure's own slide: its reference keeps its text without a jump,
+    // and the slide has no relationship to itself.
+    let slide = deck.slide(3);
+    let figure: Vec<String> = elements(&slide, "a:r")
+        .into_iter()
+        .filter(|r| texts(r).contains("Figure\u{a0}1") && !texts(r).contains(':'))
+        .collect();
+    assert_eq!(figure.len(), 1, "{slide}");
+    assert!(!figure[0].contains("<a:hlinkClick"), "{}", figure[0]);
+    assert!(!deck.slide_rels(3).contains(r#"Target="slide3.xml""#));
+}
+
 /// A long paragraph stays one paragraph in a box as wide as typst set it,
 /// which `PowerPoint` wraps; every text box has a positive size.
 #[test]

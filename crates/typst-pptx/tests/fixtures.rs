@@ -61,6 +61,7 @@ fixtures! {
     flow_links: "flow/links.typ",
     flow_loops_and_tables: "flow/loops_and_tables.typ",
     flow_multi_slide_nested_lists: "flow/multi_slide_nested_lists.typ",
+    flow_outline_links: "flow/outline_links.typ",
     flow_see_through_and_turned: "flow/see_through_and_turned.typ",
     flow_shapes: "flow/shapes.typ",
     flow_slide_links: "flow/slide_links.typ",
