@@ -237,7 +237,9 @@ fn test_compile_pptx_pages() {
     assert_exit(&run, 1);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        stderr.contains("the page ranges select none of the document's 5 pages"),
+        stderr.contains(
+            "no page to export: --pages selects none of the document's 5 pages"
+        ),
         "{stderr}"
     );
     assert!(!project.path("none.pptx").exists());

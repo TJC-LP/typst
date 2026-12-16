@@ -204,13 +204,20 @@ pub struct Pptx {
     pub report: Report,
 }
 
-/// The writer failed.
+/// The writer failed, or the pages to export select no page.
 #[derive(Clone, Debug)]
 pub struct Error(String);
 
+impl Error {
+    /// Writing the deck failed for this reason.
+    fn failed(reason: impl fmt::Display) -> Self {
+        Self(format!("writing the deck failed: {reason}"))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "writing the deck failed: {}", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -270,7 +277,7 @@ fn build(
     if pages.is_empty() {
         let count = document.pages().len();
         return Err(Error(format!(
-            "the page ranges select none of the document's {count} page{}",
+            "no page to export: --pages selects none of the document's {count} page{}",
             if count == 1 { "" } else { "s" }
         )));
     }
@@ -361,7 +368,7 @@ fn template_dict(document: &PagedDocument) -> Option<typst::foundations::Dict> {
 
 fn read_template(bytes: &[u8]) -> Result<TemplateArtifacts, Error> {
     TemplateArtifacts::from_bytes(bytes)
-        .map_err(|e| Error(format!("reading the template: {e:#}")))
+        .map_err(|e| Error::failed(format_args!("reading the template: {e:#}")))
 }
 
 /// Exports a laid-out document to a `.pptx` file, for a caller that reports
@@ -391,7 +398,7 @@ pub fn export(
 pub fn write(model: &DeckModel, options: &PptxOptions) -> Result<Vec<u8>, Error> {
     let mut out = Cursor::new(Vec::new());
     export_deck_model(model, &export_options(options), &mut out)
-        .map_err(|e| Error(format!("{e:#}")))?;
+        .map_err(|e| Error::failed(format_args!("{e:#}")))?;
     Ok(out.into_inner())
 }
 
@@ -429,10 +436,10 @@ fn write_on_artifacts(
         }
     }
     let package = PreparedPptxExport::from_parts(model, artifacts.into())
-        .map_err(|e| Error(format!("{e:#}")))?;
+        .map_err(|e| Error::failed(format_args!("{e:#}")))?;
     let mut out = Cursor::new(Vec::new());
     export_prepared_deck_model(&package, &export_options(options), &mut out)
-        .map_err(|e| Error(format!("{e:#}")))?;
+        .map_err(|e| Error::failed(format_args!("{e:#}")))?;
     Ok(out.into_inner())
 }
 
@@ -2418,6 +2425,34 @@ mod tests {
     }
 
     #[test]
+    fn a_link_from_a_page_left_out_onto_an_exported_one_warns() {
+        // The link starts on page 1 and goes on onto page 2; with page 2
+        // alone exported, its text there is left without the link and the
+        // report says so.
+        let document = compile(
+            "#set page(width: 960pt, height: 200pt)\n\
+             #set text(font: \"DejaVu Sans Mono\")\n\
+             #v(80pt)\n\
+             #link(<far>)[#lorem(120)]\n\
+             #pagebreak()\n\
+             = Far <far>\n",
+        );
+        assert_eq!(document.pages().len(), 3);
+        let options = PptxOptions {
+            pages: Some(ranges(&[(Some(2), Some(2))])),
+            ..PptxOptions::default()
+        };
+        let (_, report) = deck(&document, &options).unwrap();
+        let links: Vec<&Issue> =
+            report.issues.iter().filter(|i| i.kind == IssueKind::Link).collect();
+        assert_eq!(links.len(), 1, "{:?}", report.issues);
+        assert!(
+            links[0].message.contains("links to page 3, which isn't exported"),
+            "{links:?}"
+        );
+    }
+
+    #[test]
     fn pages_that_select_no_page_are_an_error() {
         let document = compile(SLIDE);
         let options = PptxOptions {
@@ -2427,7 +2462,7 @@ mod tests {
         let err = pptx(&document, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "writing the deck failed: the page ranges select none of the document's 1 page"
+            "no page to export: --pages selects none of the document's 1 page"
         );
     }
 

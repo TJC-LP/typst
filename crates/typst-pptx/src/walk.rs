@@ -992,11 +992,14 @@ impl Walker {
         self.close_scope(scope);
     }
 
-    /// Whether this is the first time `kind` comes up for this element: a
-    /// link, an equation or a rotated paragraph is reported once, not once
-    /// per text item.
+    /// Whether this is the first time `kind` comes up for this element on an
+    /// exported page: a link, an equation or a rotated paragraph is reported
+    /// once, not once per text item. A page left out reports nothing and
+    /// records nothing, so a link that starts on it and goes on to an
+    /// exported page is reported there.
     fn once(&mut self, kind: IssueKind, location: Location) -> bool {
-        self.reported.insert((kind, location.hash()))
+        self.exported.as_ref().is_none_or(|ranges| exports(ranges, self.page))
+            && self.reported.insert((kind, location.hash()))
     }
 
     fn issue(&mut self, kind: IssueKind, message: impl Into<String>) {
