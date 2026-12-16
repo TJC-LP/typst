@@ -539,6 +539,7 @@ mod tests {
             paragraphs: vec![],
             text_style: None,
             rotation_deg: 0.0,
+            link: None,
         };
         let mut issues = vec![];
         let slides = paginate(

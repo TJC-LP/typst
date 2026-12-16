@@ -144,15 +144,30 @@ fn drop_missing_slide_links(slides: &mut [Slide]) {
     let count = slides.len();
     for slide in slides {
         let fills = slide.fills.iter_mut().map(|fill| &mut fill.content);
+        let drop = |link: &mut Option<Hyperlink>| {
+            if let Some(Hyperlink::Slide { slide }) = *link
+                && !(1..=count).contains(&slide)
+            {
+                *link = None;
+            }
+        };
         for item in slide.items.iter_mut().chain(fills) {
-            item_runs(item, &mut |run| {
-                if let Some(Hyperlink::Slide { slide }) = run.hyperlink
-                    && !(1..=count).contains(&slide)
-                {
-                    run.hyperlink = None;
-                }
-            });
+            item_runs(item, &mut |run| drop(&mut run.hyperlink));
+            item_links(item, &mut |link| drop(link));
         }
+    }
+}
+
+/// Calls `f` on the click action of each shape in `item`.
+fn item_links(item: &mut Item, f: &mut impl FnMut(&mut Option<Hyperlink>)) {
+    match item {
+        Item::Shape(shape) => f(&mut shape.link),
+        Item::Group(group) => {
+            for child in &mut group.items {
+                item_links(child, f);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -499,6 +514,7 @@ fn item_from_model(
             paragraphs,
             text_style,
             rotation_deg,
+            link,
         } => Ok(Item::Shape(Shape {
             frame: frame_from_rect(*bounds),
             kind: *kind,
@@ -510,6 +526,7 @@ fn item_from_model(
                 .then(|| paragraphs.iter().map(Paragraph::from).collect()),
             text_style: *text_style,
             rotation_deg: *rotation_deg,
+            link: link.clone(),
         })),
         DeckItem::Chart { asset, bounds } => {
             let chart_id =

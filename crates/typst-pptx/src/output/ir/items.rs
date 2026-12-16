@@ -6,7 +6,9 @@
 //! `ppt/media/imageN` and `ppt/charts/chartN` parts.
 
 use super::{ChartId, Frame, MediaId, Paragraph, TableCell, TextDirection};
-use crate::model::{Fill, ImageFit, ShapeKind, ShapeTextStyle, Stroke, VAlign};
+use crate::model::{
+    Fill, Hyperlink, ImageFit, ShapeKind, ShapeTextStyle, Stroke, VAlign,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Slide {
@@ -98,6 +100,9 @@ pub struct Shape {
     pub text_style: Option<ShapeTextStyle>,
     /// Clockwise turn in degrees about the frame's centre; 0 is upright.
     pub rotation_deg: f64,
+    /// Where clicking the shape goes; lowered to `a:hlinkClick` on its
+    /// `p:cNvPr`.
+    pub link: Option<Hyperlink>,
 }
 
 /// Horizontal alignment for tables within placeholders.

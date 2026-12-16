@@ -1130,9 +1130,11 @@ pub fn lower_shape(
         ));
     }
 
-    let mut sp = p::sp()
-        .with_child(p::nv_sp_pr(shape_id, &name).build())
-        .with_child(sp_pr);
+    let mut nv_sp_pr = p::nv_sp_pr(shape_id, &name);
+    if let Some(link) = &shape.link {
+        nv_sp_pr = nv_sp_pr.with_click(shape_click(link, rels));
+    }
+    let mut sp = p::sp().with_child(nv_sp_pr.build()).with_child(sp_pr);
 
     // Add text body if paragraphs are present
     if let Some(ref paragraphs) = shape.paragraphs {
@@ -1348,6 +1350,24 @@ fn link_click(
         Hyperlink::Slide { slide } => {
             let r_id = rels.add(RelType::Slide, slide_target(*slide), false);
             r_pr.slide_jump_click(&r_id)
+        }
+    }
+}
+
+/// A shape's click action over its relationship (`a:hlinkClick` in its
+/// `p:cNvPr`): an external URL, or a jump to another slide of the deck.
+fn shape_click(link: &Hyperlink, rels: &mut RelationshipManager) -> Element {
+    let click = Element::empty(Some("a"), "hlinkClick");
+    match link {
+        Hyperlink::Url(url) => {
+            let r_id = rels.add(RelType::Hyperlink, url.clone(), true);
+            click.with_ns_attr("r", "id", r_id)
+        }
+        Hyperlink::Slide { slide } => {
+            let r_id = rels.add(RelType::Slide, slide_target(*slide), false);
+            click
+                .with_ns_attr("r", "id", r_id)
+                .with_attr("action", "ppaction://hlinksldjump")
         }
     }
 }
@@ -2798,6 +2818,7 @@ mod tests {
             paragraphs: None,
             text_style: None,
             rotation_deg: 0.0,
+            link: None,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2810,6 +2831,52 @@ mod tests {
         assert!(xml.contains("<a:solidFill>"));
         assert!(xml.contains("val=\"FFFF00\"")); // Yellow fill
         assert!(xml.contains("<a:ln")); // Stroke
+    }
+
+    #[test]
+    fn lower_shape_writes_its_click_action() {
+        let lower = |link: Option<Hyperlink>| {
+            let shape = Shape {
+                frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 40.0, h_pt: 20.0 },
+                kind: ShapeKind::Rect,
+                stroke: None,
+                fill: Some(Fill {
+                    color: Some(Rgb { r: 255, g: 255, b: 255 }),
+                    alpha: Some(0),
+                }),
+                corner_radius_pt: None,
+                reversed: false,
+                paragraphs: None,
+                text_style: None,
+                rotation_deg: 0.0,
+                link,
+            };
+            let mut ids = ShapeIdAllocator::new();
+            let mut rels = RelationshipManager::new();
+            let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+            (xml, serialize_fragment(&rels.to_rels_element()))
+        };
+        let (xml, rels) = lower(Some(Hyperlink::Url("https://example.com".into())));
+        assert!(
+            xml.contains(
+                r#"<p:cNvPr id="1" name="Shape 1"><a:hlinkClick r:id="rId1"/></p:cNvPr>"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            rels.contains(r#"Target="https://example.com" TargetMode="External""#),
+            "{rels}"
+        );
+        let (xml, rels) = lower(Some(Hyperlink::Slide { slide: 3 }));
+        assert!(
+            xml.contains(
+                r#"<a:hlinkClick r:id="rId1" action="ppaction://hlinksldjump"/>"#
+            ),
+            "{xml}"
+        );
+        assert!(rels.contains(r#"Target="slide3.xml""#), "{rels}");
+        let (xml, _) = lower(None);
+        assert!(!xml.contains("hlinkClick"), "{xml}");
     }
 
     #[test]
@@ -2831,6 +2898,7 @@ mod tests {
                 paragraphs: None,
                 text_style: None,
                 rotation_deg: 0.0,
+                link: None,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2876,6 +2944,7 @@ mod tests {
             paragraphs: None,
             text_style: None,
             rotation_deg: 0.0,
+            link: None,
         };
         let mut ids = ShapeIdAllocator::new();
         let mut rels = RelationshipManager::new();
@@ -2925,6 +2994,7 @@ mod tests {
                 paragraphs: None,
                 text_style: None,
                 rotation_deg: 0.0,
+                link: None,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2978,6 +3048,7 @@ mod tests {
                 paragraphs: None,
                 text_style: None,
                 rotation_deg: 0.0,
+                link: None,
             };
 
             let mut ids = ShapeIdAllocator::new();
@@ -3257,6 +3328,7 @@ mod tests {
             paragraphs: None,
             text_style: None,
             rotation_deg: 30.0,
+            link: None,
         };
         let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
         assert!(

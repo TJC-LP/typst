@@ -418,6 +418,7 @@ impl Assets {
                     paragraphs: vec![],
                     text_style: None,
                     rotation_deg: rotation,
+                    link: None,
                 }
             }
             Graphic::Picture { rect, ext, bytes, rotation, .. } => {
@@ -2650,14 +2651,15 @@ fn link_target(url: &str) -> String {
 /// there goes nowhere, and the text looks the same without it.
 fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
     for (index, slide) in slides.iter_mut().enumerate() {
-        let mut relink = |run: &mut TextRun| {
-            if let Some(Hyperlink::Slide { slide: target }) = &mut run.hyperlink {
+        let relink_to = |link: &mut Option<Hyperlink>| {
+            if let Some(Hyperlink::Slide { slide: target }) = link {
                 match target.checked_sub(1).and_then(|page| first_slides.get(page)) {
                     Some(&first) if first != index + 1 => *target = first,
-                    _ => run.hyperlink = None,
+                    _ => *link = None,
                 }
             }
         };
+        let mut relink = |run: &mut TextRun| relink_to(&mut run.hyperlink);
         for fill in &mut slide.fills {
             match &mut fill.content {
                 Some(PlaceholderContent::Text(paragraphs)) => {
@@ -2677,7 +2679,21 @@ fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
         }
         for item in &mut slide.items {
             item_runs(item, &mut relink);
+            item_links(item, &mut |link| relink_to(link));
         }
+    }
+}
+
+/// Calls `f` on the click action of each shape in `item`.
+fn item_links(item: &mut DeckItem, f: &mut impl FnMut(&mut Option<Hyperlink>)) {
+    match item {
+        DeckItem::Shape { link, .. } => f(link),
+        DeckItem::Group { items } => {
+            for child in items {
+                item_links(child, f);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2824,6 +2840,45 @@ mod tests {
                 paragraphs[0].runs.iter().map(|r| r.hyperlink.clone()).collect();
             assert_eq!(links, expected);
         }
+    }
+
+    #[test]
+    fn shapes_that_link_to_pages_go_to_their_first_slides() {
+        // As a run's link: to page 3, on slide 4; to page 2, which starts
+        // on the slide the shape is on, left off.
+        let shape = |page: usize| DeckItem::Shape {
+            bounds: crate::model::Rect::from_origin_size(
+                Point { x_pt: 0.0, y_pt: 0.0 },
+                Size { w_pt: 10.0, h_pt: 10.0 },
+            ),
+            kind: ShapeKind::Rect,
+            stroke: None,
+            fill: None,
+            corner_radius_pt: None,
+            reversed: false,
+            paragraphs: vec![],
+            text_style: None,
+            rotation_deg: 0.0,
+            link: Some(Hyperlink::Slide { slide: page }),
+        };
+        let mut slides = vec![
+            DeckSlide::default(),
+            DeckSlide {
+                items: vec![shape(3), DeckItem::Group { items: vec![shape(2)] }],
+                ..DeckSlide::default()
+            },
+        ];
+        link_slides(&mut slides, &[1, 2, 4]);
+        let link = |item: &DeckItem| match item {
+            DeckItem::Shape { link, .. } => link.clone(),
+            DeckItem::Group { items } => match &items[0] {
+                DeckItem::Shape { link, .. } => link.clone(),
+                _ => panic!("a shape"),
+            },
+            _ => panic!("a shape"),
+        };
+        assert_eq!(link(&slides[1].items[0]), Some(Hyperlink::Slide { slide: 4 }));
+        assert_eq!(link(&slides[1].items[1]), None);
     }
 
     fn style(size: f64, bold: bool) -> RunStyle {
