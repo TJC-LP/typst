@@ -19,9 +19,11 @@
 //!   slide-number field → no findings; a slide hiding it → text-runs ERROR
 
 use std::io::{Cursor, Read, Write};
+use std::num::NonZeroUsize;
 
 use typst::diag::{FileError, FileResult};
 use typst::foundations::{Bytes, Datetime, Duration};
+use typst::layout::PageRanges;
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
@@ -175,6 +177,41 @@ fn clean_export_verifies_clean() {
 }
 
 #[test]
+fn a_deck_of_some_pages_is_checked_against_them() {
+    // Pages 1 and 3 of three exported: the text of page 2 isn't in the
+    // deck, and isn't claimed when the check is given the same pages.
+    let document = compile(
+        "#set page(width: 960pt, height: 540pt)\n\
+         Alphaline first\n#pagebreak()\n\
+         Bravoline second\n#pagebreak()\n\
+         Charlieline third",
+    );
+    let pages = PageRanges::new(vec![
+        NonZeroUsize::new(1)..=NonZeroUsize::new(1),
+        NonZeroUsize::new(3)..=None,
+    ]);
+    let options = PptxOptions {
+        pages: Some(pages.clone()),
+        ..PptxOptions::default()
+    };
+    let deck = crate::pptx(&document, &options).unwrap().bytes;
+
+    let report = verify_pptx_bytes(&document, &deck, Some(&pages)).unwrap();
+    assert!(!report.has_errors(), "{}", report.render_human());
+    assert_eq!(report.text_runs.pages, 2);
+    assert_eq!(report.text_runs.slides, 2);
+
+    // Checked against every page, page 2's text is lost.
+    let section = text_accounting(&document, &deck, None).unwrap();
+    assert_eq!(section.pages, 3);
+    assert!(
+        section.missing.iter().any(|m| m.token == "bravoline" && m.page == 2),
+        "{section:?}"
+    );
+    assert!(section.missing.iter().all(|m| m.page == 2), "{section:?}");
+}
+
+#[test]
 fn removed_text_run_is_an_error() {
     let (document, deck) = export(CLEAN);
     let broken = patch_slide1(&deck, |xml| {
@@ -192,9 +229,9 @@ fn removed_text_run_is_an_error() {
     );
 
     // Text accounting alone finds the same loss, and nothing in the clean deck.
-    let section = text_accounting(&document, &broken).unwrap();
+    let section = text_accounting(&document, &broken, None).unwrap();
     assert!(section.missing.iter().any(|missing| missing.token == "alphaline"));
-    assert!(text_accounting(&document, &deck).unwrap().missing.is_empty());
+    assert!(text_accounting(&document, &deck, None).unwrap().missing.is_empty());
 }
 
 #[test]
@@ -442,11 +479,11 @@ fn a_slide_that_is_not_well_formed_is_an_error_naming_it() {
 #[test]
 fn unreadable_deck_is_an_error() {
     let (document, _) = export(CLEAN);
-    assert!(verify_pptx_bytes(&document, b"not a zip").is_err());
+    assert!(verify_pptx_bytes(&document, b"not a zip", None).is_err());
 }
 
 fn verify(document: &PagedDocument, deck: &[u8]) -> VerifyReport {
-    verify_pptx_bytes(document, deck).expect("the deck is a zip archive")
+    verify_pptx_bytes(document, deck, None).expect("the deck is a zip archive")
 }
 
 /// Compile `text` and export it.

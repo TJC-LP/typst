@@ -26,6 +26,13 @@ const TEXT_OVER_TABLE_MIN_OVERLAP_PT: f64 = 0.5;
 const TABLE_GRAPHIC_DATA_URI: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/table";
 
+/// A full turn, and its half and quarters, in the 60000ths of a degree
+/// `a:xfrm/@rot` counts in.
+const ROT_FULL_TURN: i64 = 21_600_000;
+const ROT_HALF_TURN: i64 = 10_800_000;
+const ROT_QUARTER_TURN: i64 = 5_400_000;
+const ROT_THREE_QUARTER_TURN: i64 = 16_200_000;
+
 /// Minimum normalized character length for the duplicate-shape-text check;
 /// short labels (`"Q1"`, `"FY24"`) legitimately repeat across shapes.
 const DUPLICATE_TEXT_MIN_CHARS: usize = 8;
@@ -196,17 +203,20 @@ fn graphic_frame_xfrm_emu(frame: &roxmltree::Node<'_, '_>) -> Option<RectEmu> {
     off_ext_emu(&xfrm)
 }
 
-/// The `a:off` and `a:ext` children of a transform element as a rectangle
-/// in EMU.
+/// Where a transform element puts its shape on the slide, as a rectangle
+/// in EMU: its `a:off` and `a:ext`, or, when it carries a `rot`, the box
+/// around that frame turned about its centre.
 fn off_ext_emu(xfrm: &roxmltree::Node<'_, '_>) -> Option<RectEmu> {
     let off = xfrm.children().find(|node| is_element(node, DRAWINGML_NS, "off"))?;
     let ext = xfrm.children().find(|node| is_element(node, DRAWINGML_NS, "ext"))?;
-    Some(RectEmu {
+    let rect = RectEmu {
         x: off.attribute("x")?.parse().ok()?,
         y: off.attribute("y")?.parse().ok()?,
         cx: ext.attribute("cx")?.parse().ok()?,
         cy: ext.attribute("cy")?.parse().ok()?,
-    })
+    };
+    let rot = xfrm.attribute("rot").and_then(|r| r.parse().ok()).unwrap_or(0);
+    Some(rect.turned(rot))
 }
 
 /// Axis-aligned rectangle in EMU, named as `a:off`/`a:ext` spell it.
@@ -225,6 +235,34 @@ impl RectEmu {
 
     const fn bottom(self) -> i64 {
         self.y.saturating_add(self.cy)
+    }
+
+    /// The box around this frame turned clockwise about its centre by
+    /// `rot`, in 60000ths of a degree as `a:xfrm` spells it.
+    fn turned(self, rot: i64) -> Self {
+        let rot = rot.rem_euclid(ROT_FULL_TURN);
+        let (cx, cy) = match rot {
+            0 | ROT_HALF_TURN => return self,
+            ROT_QUARTER_TURN | ROT_THREE_QUARTER_TURN => (self.cy, self.cx),
+            _ => {
+                #[allow(clippy::cast_precision_loss)] // far below 2^52
+                let (w, h, rot) = (self.cx as f64, self.cy as f64, rot as f64);
+                let angle = typst::layout::Angle::deg(rot / 60_000.0);
+                let (sin, cos) = (angle.sin().abs(), angle.cos().abs());
+                #[allow(clippy::cast_possible_truncation)] // bounded by w + h
+                let turned = (
+                    (w * cos + h * sin).round() as i64,
+                    (w * sin + h * cos).round() as i64,
+                );
+                turned
+            }
+        };
+        Self {
+            x: self.x + (self.cx - cx) / 2,
+            y: self.y + (self.cy - cy) / 2,
+            cx,
+            cy,
+        }
     }
 
     /// Width and height of the intersection with `other`. Zero or less on
@@ -659,6 +697,119 @@ mod tests {
             probe_table(),
         ]);
         assert!(beside.is_empty(), "{beside:?}");
+    }
+
+    /// `shape`, turned clockwise by `rot` (60000ths of a degree).
+    fn turned_shape(
+        name: &str,
+        (x, y, w, h): (f64, f64, f64, f64),
+        rot: i64,
+        text: &str,
+    ) -> String {
+        shape(name, x, y, w, h, text)
+            .replace("<a:xfrm>", &format!("<a:xfrm rot=\"{rot}\">"))
+    }
+
+    #[test]
+    fn text_box_turned_beside_the_table_is_not_reported() {
+        // Upright, the label's frame (40..240 pt across, 182.4..212.4 pt
+        // down) reaches 40 pt into the table; turned a quarter back about
+        // its centre it stands 125..155 pt across, left of the table.
+        let table = graphic_frame(
+            "Table 3",
+            200.0,
+            120.0,
+            240.0,
+            150.0,
+            TABLE_GRAPHIC_DATA_URI,
+            "<a:tbl><a:tblPr/></a:tbl>",
+        );
+        let frame = (40.0, 182.4, 200.0, 30.0);
+        let upright = text_over_table_errors(&[
+            turned_shape("TextBox 2", frame, 0, "Region totals"),
+            table.clone(),
+        ]);
+        assert_eq!(upright.len(), 1, "{upright:?}");
+        for rot in [16_200_000, 5_400_000, -5_400_000] {
+            let errors = text_over_table_errors(&[
+                turned_shape("TextBox 2", frame, rot, "Region totals"),
+                table.clone(),
+            ]);
+            assert!(errors.is_empty(), "rot {rot}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn text_box_turned_into_the_table_is_an_error() {
+        // Upright, 300..500 pt across and 100..130 pt down, above the
+        // table; turned a quarter it stands 15..215 pt down, 32.6 pt past
+        // the table's top.
+        let frame = (300.0, 100.0, 200.0, 30.0);
+        let upright = text_over_table_errors(&[
+            turned_shape("TextBox 2", frame, 0, "Echoline caption"),
+            probe_table(),
+        ]);
+        assert!(upright.is_empty(), "{upright:?}");
+        let turned = text_over_table_errors(&[
+            turned_shape("TextBox 2", frame, 16_200_000, "Echoline caption"),
+            probe_table(),
+        ]);
+        assert_eq!(turned.len(), 1, "{turned:?}");
+        assert!(
+            turned[0].contains("extends 32.6 pt below the top of table \"Table 4\""),
+            "{turned:?}"
+        );
+        // Turned 30°, its box is 188.2 pt wide and 126.0 pt tall about the
+        // same centre: 52 pt down to 178 pt, short of the table.
+        let slight = text_over_table_errors(&[
+            turned_shape("TextBox 2", frame, 1_800_000, "Echoline caption"),
+            probe_table(),
+        ]);
+        assert!(slight.is_empty(), "{slight:?}");
+    }
+
+    #[test]
+    fn turned_frames_are_bounded_about_their_centre() {
+        let rect = RectEmu { x: 1000, y: 2000, cx: 400, cy: 100 };
+        assert_eq!(rect.turned(0), rect);
+        assert_eq!(rect.turned(10_800_000), rect);
+        let quarter = RectEmu { x: 1150, y: 1850, cx: 100, cy: 400 };
+        assert_eq!(rect.turned(5_400_000), quarter);
+        assert_eq!(rect.turned(-5_400_000), quarter);
+        assert_eq!(rect.turned(16_200_000), quarter);
+        // 45°: (400 + 100) / √2 = 353.6 either way.
+        let eighth = rect.turned(2_700_000);
+        assert_eq!((eighth.cx, eighth.cy), (354, 354));
+        assert_eq!((eighth.x, eighth.y), (1023, 1873));
+    }
+
+    #[test]
+    fn turned_filled_shape_is_measured_turned_for_occlusion() {
+        // A filled band 540 pt wide and 960 pt tall, turned a quarter,
+        // covers the whole 960 × 540 pt slide after content.
+        let band = shape("Band", 210.0, -210.0, 540.0, 960.0, "").replace(
+            "</a:prstGeom>",
+            "</a:prstGeom><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill>",
+        );
+        let turned = band.replace("<a:xfrm>", "<a:xfrm rot=\"5400000\">");
+        let check = |band: &str| {
+            let xml = format!(
+                "{SLIDE_HEAD}{}{band}{SLIDE_TAIL}",
+                shape("Title", 36.0, 36.0, 400.0, 40.0, "Echoline caption")
+            );
+            let doc = roxmltree::Document::parse(&xml).expect("well-formed slide XML");
+            let mut errors = Vec::new();
+            check_occlusion(
+                "ppt/slides/slide1.xml",
+                &doc,
+                12_192_000,
+                6_858_000,
+                &mut errors,
+            );
+            errors
+        };
+        assert!(check(&band).is_empty(), "{:?}", check(&band));
+        assert_eq!(check(&turned).len(), 1, "{:?}", check(&turned));
     }
 
     #[test]

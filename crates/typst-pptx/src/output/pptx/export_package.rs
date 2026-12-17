@@ -320,6 +320,8 @@ mod tests {
                         ext: "png".to_string(),
                         bytes: vec![1, 2, 3, 4],
                     }),
+                    alt: None,
+                    rotation_deg: 0.0,
                 }],
             }],
             assets: AssetStore::default(),

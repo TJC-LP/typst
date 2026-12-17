@@ -49,7 +49,7 @@ use crate::pagination;
 use crate::report::{Issue, IssueKind, RegionReport, Report, SlideReport};
 use crate::style::{self, Link, Rect, Script};
 use crate::walk::{
-    CellRead, ChartRead, Graphic, Marker, PageRead, Para, Region, Run, TableRead,
+    CellRead, ChartRead, Graphic, Marker, PageRead, Para, Region, Run, TableRead, Turn,
     clip_text,
 };
 
@@ -77,8 +77,9 @@ pub(crate) fn build(
     });
     let mut assets = Assets::default();
     let mut slides: Vec<DeckSlide> = vec![];
-    // Each page's first slide, by page number from 1.
-    let mut first_slides: Vec<usize> = vec![];
+    // Each page's first slide, by page number from 1: `None` for a page
+    // that isn't exported.
+    let mut first_slides: Vec<Option<usize>> = vec![];
     let fitted = crate::output::pptx::templates::slide_size(size);
     let mut size_noted = false;
     for page in pages {
@@ -197,6 +198,12 @@ pub(crate) fn build(
         for graphic in graphics {
             items.push((graphic.order(), assets.item(graphic, &mut slide_report)));
         }
+        // Link areas go over everything else on the slide, the text box
+        // that holds what they link included: a click in a slide show
+        // reaches the topmost shape under it.
+        for (_, rect, link) in page.links {
+            items.push((usize::MAX, link_area(rect, &link)));
+        }
         for chart in page.charts {
             slide_report.charts += 1;
             items.push((chart.order, assets.chart(chart)));
@@ -274,14 +281,20 @@ pub(crate) fn build(
             .filter(|(index, _)| !in_placeholders.contains(index))
             .map(|(_, table)| table.rect)
             .collect();
-        beside.extend(boxes.iter().filter_map(|(group, _)| lines_rect(group)));
+        beside.extend(boxes.iter().filter_map(|(group, _)| {
+            let rect = lines_rect(group)?;
+            Some(group[0].turn.map_or(rect, |turn| turn.bounds(rect)))
+        }));
         for (group, direct) in boxes {
             let order = group.iter().map(|p| p.order).max().unwrap_or(0);
-            let mut text_box = match direct {
-                Some(spec) => {
+            let mut text_box = match (direct, group[0].turn) {
+                (Some(spec), _) => {
                     direct_text_box(&group, spec, template, page.number, &mut issues)
                 }
-                None => text_box(&group, page.number, size, &beside, &mut issues),
+                (None, Some(turn)) => {
+                    turned_text_box(&group, turn, page.number, &mut issues)
+                }
+                (None, None) => text_box(&group, page.number, size, &beside, &mut issues),
             };
             // A display equation's box: for readers without Office Math, the
             // equation as typst drew it.
@@ -319,7 +332,10 @@ pub(crate) fn build(
         // The page's first slide, now that pages before it may have
         // continued on more slides than one.
         let first = slides.len() + 1;
-        first_slides.push(first);
+        if first_slides.len() < page.number {
+            first_slides.resize(page.number, None);
+        }
+        first_slides[page.number - 1] = Some(first);
         for issue in &mut issues {
             issue.slide = first;
         }
@@ -380,7 +396,14 @@ impl Assets {
     fn item(&mut self, graphic: Graphic, report: &mut SlideReport) -> DeckItem {
         match graphic {
             Graphic::Shape {
-                rect, kind, fill, stroke, corner_radius, reversed, ..
+                rect,
+                kind,
+                fill,
+                stroke,
+                corner_radius,
+                reversed,
+                rotation,
+                ..
             } => {
                 report.shapes += 1;
                 DeckItem::Shape {
@@ -393,18 +416,31 @@ impl Assets {
                             color: Some(outline.color),
                             dash,
                             cap,
+                            alpha: opacity(outline.alpha),
                         }
                     }),
-                    fill: fill.map(|color| Fill { color: Some(color) }),
+                    fill: fill.map(|(color, alpha)| Fill {
+                        color: Some(color),
+                        alpha: opacity(alpha),
+                    }),
                     corner_radius_pt: corner_radius,
                     reversed,
                     paragraphs: vec![],
                     text_style: None,
+                    rotation_deg: rotation,
+                    link: None,
                 }
             }
-            Graphic::Picture { rect, ext, bytes, .. } => {
+            Graphic::Picture { rect, ext, bytes, rotation, alt, .. } => {
                 report.pictures += 1;
-                self.image(ext, bytes, rect)
+                let mut picture = self.image(ext, bytes, rect);
+                if let DeckItem::Picture { rotation_deg, alt: description, .. } =
+                    &mut picture
+                {
+                    *rotation_deg = rotation;
+                    *description = alt;
+                }
+                picture
             }
         }
     }
@@ -433,8 +469,15 @@ impl Assets {
             bounds: model_rect(rect),
             fit: ImageFit::Stretch,
             embedded: None,
+            alt: None,
+            rotation_deg: 0.0,
         }
     }
+}
+
+/// An alpha as the model carries it: `None` for opaque.
+fn opacity(alpha: u8) -> Option<u8> {
+    (alpha < 255).then_some(alpha)
 }
 
 fn model_rect(rect: Rect) -> crate::model::Rect {
@@ -501,6 +544,8 @@ struct Prepared {
     snippet: String,
     /// A display equation's paragraph: centred, in a box of its own.
     display: bool,
+    /// The turn of the turned group it is in (see [`Para::turn`]).
+    turn: Option<Turn>,
 }
 
 /// Prepares a paragraph: trims it, sizes sub- and superscripts, finds its
@@ -755,6 +800,7 @@ fn prepare(para: &Para, slide: usize, issues: &mut Vec<Issue>) -> Vec<Prepared> 
             placeholder: para.placeholder.clone(),
             snippet: snippet.clone(),
             display,
+            turn: para.turn,
         });
     }
     out
@@ -873,6 +919,9 @@ fn table_fills(
             Some(_) if text || drawn.contains(name) => {
                 format!("the placeholder {name:?} holds more than its table")
             }
+            Some(_) if table.overlaid => format!(
+                "the table in placeholder {name:?} has pictures or shapes over its cells, which stay where typst drew them"
+            ),
             Some(_) if covered.contains(&index) => format!(
                 "the table in placeholder {name:?} is drawn over something typst drew before it"
             ),
@@ -965,11 +1014,18 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
                     top: side(r == cell.row, &cell.borders.top),
                     bottom: side(first || r + 1 == last_row, &cell.borders.bottom),
                 };
+                // A gap row's height is typst's: what a cell spanning it
+                // covers there adds no insets.
+                let covered = k > cell.column || r > cell.row;
+                let thin = covered && table.gap_rows.get(r).copied().unwrap_or(false);
                 *slot = TableCell {
-                    fill: cell.fill,
+                    fill: cell.fill.map(|(rgb, _)| rgb),
+                    fill_alpha: cell.fill.and_then(|(_, alpha)| opacity(alpha)),
                     borders: Some(borders),
                     h_merge: k > cell.column,
                     v_merge: r > cell.row,
+                    margins: thin.then(CellMargins::default),
+                    gap: cell.gap,
                     ..TableCell::default()
                 };
             }
@@ -1535,7 +1591,10 @@ impl<'a> Expected<'a> {
             style.size_pt = Some(own);
         }
         let colour = |c: Option<Rgb>| c.is_some() && c == run.style.color;
-        if colour(first.color) || colour(level.and_then(|l| l.color)) {
+        // A see-through colour is written: the template's is opaque.
+        if (colour(first.color) || colour(level.and_then(|l| l.color)))
+            && style.alpha.is_none()
+        {
             style.color = None;
         }
         let flag = |value: bool, own: Option<bool>, level: Option<bool>| {
@@ -1633,6 +1692,7 @@ fn marker_paragraph(m: &Marker, para: &Para) -> Prepared {
         placeholder: para.placeholder.clone(),
         snippet: m.text.clone(),
         display: false,
+        turn: para.turn,
     }
 }
 
@@ -1968,7 +2028,8 @@ fn group_boxes(prepared: Vec<Prepared>) -> Vec<Vec<Prepared>> {
 /// `PowerPoint` numbers it on from its list's items in the box.
 fn joins(group: &[Prepared], p: &Prepared) -> bool {
     let (first, prev) = (&group[0], &group[group.len() - 1]);
-    if p.cell || first.cell || p.placeholder != first.placeholder {
+    if p.cell || first.cell || p.placeholder != first.placeholder || p.turn != first.turn
+    {
         return false;
     }
     // `PowerPoint` sets a display equation's lines in heights of its own.
@@ -2297,6 +2358,51 @@ fn text_box(
     text_box
 }
 
+/// The text box for paragraphs typst turned: laid out upright where the
+/// walk put them, then turned into place about the box's centre. Its
+/// lines stay as typst set them, past the slide's edges too: what a box
+/// beside it upright would be in its way is not, turned. Its frame hugs
+/// its lines, with no insets: turned, an inset reaches sideways past
+/// where typst set the text, over what typst set beside it (a table
+/// beside a label turned up its side).
+fn turned_text_box(
+    group: &[Prepared],
+    turn: Turn,
+    slide: usize,
+    issues: &mut Vec<Issue>,
+) -> DeckTextBox {
+    const ANYWHERE: Size = Size { w_pt: 1e6, h_pt: 1e6 };
+    let mut text_box = text_box(group, slide, ANYWHERE, &[], issues);
+    let insets = text_box.insets.unwrap_or(crate::model::CellMargins {
+        left_pt: INSET_X,
+        top_pt: INSET_Y,
+        right_pt: INSET_X,
+        bottom_pt: INSET_Y,
+    });
+    let frame = text_box.bounds;
+    text_box.bounds = crate::model::Rect::from_origin_size(
+        Point {
+            x_pt: frame.origin.x_pt + insets.left_pt,
+            y_pt: frame.origin.y_pt + insets.top_pt,
+        },
+        Size {
+            w_pt: frame.size.w_pt - insets.left_pt - insets.right_pt,
+            h_pt: frame.size.h_pt - insets.top_pt - insets.bottom_pt,
+        },
+    );
+    text_box.insets = Some(crate::model::CellMargins::default());
+    let bounds = text_box.bounds;
+    let placed = turn.place(Rect::new(
+        bounds.origin.x_pt,
+        bounds.origin.y_pt,
+        bounds.size.w_pt,
+        bounds.size.h_pt,
+    ));
+    text_box.bounds = model_rect(placed);
+    text_box.rotation_deg = turn.degrees();
+    text_box
+}
+
 /// A text box frame, with the default insets, kept on a slide
 /// `slide_size` big (its height: down to what is below the box, if that is
 /// higher): where the frame reaches past an edge only by that side's inset
@@ -2564,17 +2670,20 @@ fn link_target(url: &str) -> String {
 /// Points each link to a page, which names the page's number while the
 /// pages are read, at the page's first slide (`first_slides`, by page): a
 /// page may continue on more slides than one. A link to a page without a
-/// slide is left off.
-fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
-    let mut relink = |run: &mut TextRun| {
-        if let Some(Hyperlink::Slide { slide }) = &mut run.hyperlink {
-            match slide.checked_sub(1).and_then(|page| first_slides.get(page)) {
-                Some(first) => *slide = *first,
-                None => run.hyperlink = None,
+/// slide (one the document doesn't have, or one not exported) is left off,
+/// and so is one to the slide the link is on: a jump there goes nowhere,
+/// and the text looks the same without it.
+fn link_slides(slides: &mut [DeckSlide], first_slides: &[Option<usize>]) {
+    for (index, slide) in slides.iter_mut().enumerate() {
+        let relink_to = |link: &mut Option<Hyperlink>| {
+            if let Some(Hyperlink::Slide { slide: target }) = link {
+                match target.checked_sub(1).and_then(|page| first_slides.get(page)) {
+                    Some(&Some(first)) if first != index + 1 => *target = first,
+                    _ => *link = None,
+                }
             }
-        }
-    };
-    for slide in slides {
+        };
+        let mut relink = |run: &mut TextRun| relink_to(&mut run.hyperlink);
         for fill in &mut slide.fills {
             match &mut fill.content {
                 Some(PlaceholderContent::Text(paragraphs)) => {
@@ -2595,7 +2704,44 @@ fn link_slides(slides: &mut [DeckSlide], first_slides: &[usize]) {
         for item in &mut slide.items {
             item_runs(item, &mut relink);
         }
+        relink_shapes(&mut slide.items, &mut |link| relink_to(link));
     }
+}
+
+/// Calls `f` on the click action of each shape in `items`, and leaves off
+/// each see-through link area (see [`link_area`]) whose link `f` left off:
+/// with nowhere to go, it would only take the clicks meant for what it
+/// covers while the slide is edited. A group left empty goes too.
+fn relink_shapes(items: &mut Vec<DeckItem>, f: &mut impl FnMut(&mut Option<Hyperlink>)) {
+    items.retain_mut(|item| match item {
+        DeckItem::Shape { link, .. } => {
+            let linked = link.is_some();
+            f(link);
+            let dropped = linked && link.is_none();
+            !(dropped && is_link_area(item))
+        }
+        DeckItem::Group { items } => {
+            let had_items = !items.is_empty();
+            relink_shapes(items, f);
+            !had_items || !items.is_empty()
+        }
+        _ => true,
+    });
+}
+
+/// Whether `item` looks like a [`link_area`]: a rectangle with no outline,
+/// a clear fill and no text.
+fn is_link_area(item: &DeckItem) -> bool {
+    matches!(
+        item,
+        DeckItem::Shape {
+            kind: ShapeKind::Rect,
+            stroke: None,
+            fill: Some(Fill { alpha: Some(0), .. }),
+            paragraphs,
+            ..
+        } if paragraphs.is_empty()
+    )
 }
 
 /// Calls `f` on each text run in `item`.
@@ -2634,20 +2780,48 @@ fn text_run(run: &Run) -> TextRun {
             underline: style.underline,
             strikethrough: style.strike,
             color: style.color,
+            alpha: (style.alpha < 255).then_some(style.alpha),
             baseline: style.script.map(|s| match s {
                 Script::Sub => BaselineShift::Subscript,
                 Script::Super => BaselineShift::Superscript,
             }),
             spacing_pt: letter_spacing(run.tracking),
         },
-        hyperlink: style.link.as_ref().map(|link| match link {
-            Link::Url(url) => Hyperlink::Url(link_target(url)),
-            // The page's number, until every page has its slides (see
-            // `link_slides`).
-            Link::Page(page) => Hyperlink::Slide { slide: *page },
-        }),
+        hyperlink: style.link.as_ref().map(hyperlink),
         is_line_break: false,
         math: run.omml.clone(),
+    }
+}
+
+/// Where a link goes, as the deck holds it.
+fn hyperlink(link: &Link) -> Hyperlink {
+    match link {
+        Link::Url(url) => Hyperlink::Url(link_target(url)),
+        // The page's number, until every page has its slides (see
+        // `link_slides`).
+        Link::Page(page) => Hyperlink::Slide { slide: *page },
+    }
+}
+
+/// A see-through rectangle over what typst links at `rect` that goes
+/// where the link goes (see [`crate::walk::PageRead::links`]): a click
+/// on it in a slide show follows the link. Its fill is there but clear,
+/// as `PowerPoint` takes a click only on a shape's fill or outline.
+fn link_area(rect: Rect, link: &Link) -> DeckItem {
+    DeckItem::Shape {
+        bounds: model_rect(rect),
+        kind: ShapeKind::Rect,
+        stroke: None,
+        fill: Some(Fill {
+            color: Some(crate::model::Rgb { r: 0xFF, g: 0xFF, b: 0xFF }),
+            alpha: Some(0),
+        }),
+        corner_radius_pt: None,
+        reversed: false,
+        paragraphs: vec![],
+        text_style: None,
+        rotation_deg: 0.0,
+        link: Some(hyperlink(link)),
     }
 }
 
@@ -2676,9 +2850,10 @@ mod tests {
 
     #[test]
     fn links_to_pages_go_to_their_first_slides() {
-        // Page 2 continued on slides 2 and 3: a link to page 3 goes to
-        // slide 4, one to page 1 stays on slide 1, and one to a page
-        // without a slide is left off.
+        // Page 2 continued on slides 2 and 3: a link on slide 2 to page 3
+        // goes to slide 4, one to page 1 stays on slide 1, and one to a
+        // page without a slide is left off, as is one to page 2, which
+        // starts on the slide the link is on.
         let linked = |page: usize| TextRun {
             text: format!("page {page}"),
             hyperlink: Some(Hyperlink::Slide { slide: page }),
@@ -2690,51 +2865,141 @@ mod tests {
         };
         let paragraph = Paragraph {
             props: ParaProps::default(),
-            runs: vec![linked(3), linked(1), linked(7), url.clone()],
+            runs: vec![linked(3), linked(1), linked(7), linked(2), url.clone()],
         };
-        let mut slides = vec![DeckSlide {
-            fills: vec![PlannedPlaceholderFill {
-                placeholder: "body".into(),
-                node_ids: vec![],
-                content: Some(PlaceholderContent::Text(vec![paragraph.clone()])),
-                autostyle: true,
-                autofit: true,
-                paginate: true,
-                rows_per_slide: None,
-            }],
-            items: vec![DeckItem::Group {
-                items: vec![DeckItem::TextBox(DeckTextBox::new(
-                    crate::model::Rect::from_origin_size(
-                        Point { x_pt: 0.0, y_pt: 0.0 },
-                        Size { w_pt: 10.0, h_pt: 10.0 },
-                    ),
-                    vec![],
-                    vec![paragraph],
-                    None,
-                    None,
-                    false,
-                    false,
-                ))],
-            }],
-            ..DeckSlide::default()
-        }];
-        link_slides(&mut slides, &[1, 2, 4]);
+        let mut slides = vec![
+            DeckSlide::default(),
+            DeckSlide {
+                fills: vec![PlannedPlaceholderFill {
+                    placeholder: "body".into(),
+                    node_ids: vec![],
+                    content: Some(PlaceholderContent::Text(vec![paragraph.clone()])),
+                    autostyle: true,
+                    autofit: true,
+                    paginate: true,
+                    rows_per_slide: None,
+                }],
+                items: vec![DeckItem::Group {
+                    items: vec![DeckItem::TextBox(DeckTextBox::new(
+                        crate::model::Rect::from_origin_size(
+                            Point { x_pt: 0.0, y_pt: 0.0 },
+                            Size { w_pt: 10.0, h_pt: 10.0 },
+                        ),
+                        vec![],
+                        vec![paragraph],
+                        None,
+                        None,
+                        false,
+                        false,
+                    ))],
+                }],
+                ..DeckSlide::default()
+            },
+        ];
+        link_slides(&mut slides, &[Some(1), Some(2), Some(4)]);
         let expected = [
             Some(Hyperlink::Slide { slide: 4 }),
             Some(Hyperlink::Slide { slide: 1 }),
             None,
+            None,
             url.hyperlink,
         ];
-        let Some(PlaceholderContent::Text(filled)) = &slides[0].fills[0].content else {
+        let Some(PlaceholderContent::Text(filled)) = &slides[1].fills[0].content else {
             panic!("a text fill");
         };
-        let DeckItem::Group { items } = &slides[0].items[0] else { panic!("a group") };
+        let DeckItem::Group { items } = &slides[1].items[0] else { panic!("a group") };
         let DeckItem::TextBox(text_box) = &items[0] else { panic!("a text box") };
         for paragraphs in [filled, &text_box.paragraphs] {
             let links: Vec<_> =
                 paragraphs[0].runs.iter().map(|r| r.hyperlink.clone()).collect();
             assert_eq!(links, expected);
         }
+    }
+
+    #[test]
+    fn shapes_that_link_to_pages_go_to_their_first_slides() {
+        // As a run's link: to page 3, on slide 4; to page 2, which starts
+        // on the slide the shape is on, left off.
+        let shape = |page: usize| DeckItem::Shape {
+            bounds: crate::model::Rect::from_origin_size(
+                Point { x_pt: 0.0, y_pt: 0.0 },
+                Size { w_pt: 10.0, h_pt: 10.0 },
+            ),
+            kind: ShapeKind::Rect,
+            stroke: None,
+            fill: None,
+            corner_radius_pt: None,
+            reversed: false,
+            paragraphs: vec![],
+            text_style: None,
+            rotation_deg: 0.0,
+            link: Some(Hyperlink::Slide { slide: page }),
+        };
+        let mut slides = vec![
+            DeckSlide::default(),
+            DeckSlide {
+                items: vec![shape(3), DeckItem::Group { items: vec![shape(2)] }],
+                ..DeckSlide::default()
+            },
+        ];
+        link_slides(&mut slides, &[Some(1), Some(2), Some(4)]);
+        let link = |item: &DeckItem| match item {
+            DeckItem::Shape { link, .. } => link.clone(),
+            DeckItem::Group { items } => match &items[0] {
+                DeckItem::Shape { link, .. } => link.clone(),
+                _ => panic!("a shape"),
+            },
+            _ => panic!("a shape"),
+        };
+        assert_eq!(link(&slides[1].items[0]), Some(Hyperlink::Slide { slide: 4 }));
+        assert_eq!(link(&slides[1].items[1]), None);
+
+        // A clear link area whose link is left off goes, and a group it
+        // leaves empty with it; one that still links stays.
+        let rect = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+        let mut slides = vec![
+            DeckSlide::default(),
+            DeckSlide {
+                items: vec![
+                    link_area(rect, &Link::Page(3)),
+                    link_area(rect, &Link::Page(2)),
+                    DeckItem::Group { items: vec![link_area(rect, &Link::Page(2))] },
+                    DeckItem::Group {
+                        items: vec![shape(2), link_area(rect, &Link::Page(9))],
+                    },
+                ],
+                ..DeckSlide::default()
+            },
+        ];
+        link_slides(&mut slides, &[Some(1), Some(2), Some(4)]);
+        let items = &slides[1].items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(link(&items[0]), Some(Hyperlink::Slide { slide: 4 }));
+        // Only areas go: a shape with no fill keeps its place.
+        let DeckItem::Group { items: group } = &items[1] else { panic!("{items:?}") };
+        assert_eq!(group.len(), 1, "{group:?}");
+        assert_eq!(link(&group[0]), None);
+
+        // Pages 1 and 3 exported, page 2 not: a link to page 3 goes to its
+        // slide, the second; one to page 2 is left off, its area with it.
+        let mut slides = vec![
+            DeckSlide {
+                items: vec![
+                    shape(3),
+                    shape(2),
+                    link_area(rect, &Link::Page(2)),
+                    link_area(rect, &Link::Page(3)),
+                ],
+                ..DeckSlide::default()
+            },
+            DeckSlide::default(),
+        ];
+        link_slides(&mut slides, &[Some(1), None, Some(2)]);
+        let items = &slides[0].items;
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(link(&items[0]), Some(Hyperlink::Slide { slide: 2 }));
+        assert_eq!(link(&items[1]), None);
+        assert_eq!(link(&items[2]), Some(Hyperlink::Slide { slide: 2 }));
     }
 
     fn style(size: f64, bold: bool) -> RunStyle {
@@ -2744,6 +3009,7 @@ mod tests {
             bold,
             italic: false,
             color: Some(INK),
+            alpha: 255,
             underline: false,
             strike: false,
             script: None,
@@ -2834,6 +3100,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: Some(false),
             placeholder: Some("content_1".into()),
         }
@@ -2865,6 +3132,7 @@ mod tests {
             table_cell: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         }
@@ -3082,6 +3350,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3126,6 +3395,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3234,6 +3504,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3274,6 +3545,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: None,
             placeholder: None,
         };
@@ -3503,6 +3775,7 @@ mod tests {
             list_root: None,
             frame: None,
             text_box: None,
+            turn: None,
             justify: Some(true),
             placeholder: None,
         };

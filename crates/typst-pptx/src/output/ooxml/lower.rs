@@ -160,11 +160,12 @@ pub fn lower_textbox(
 
     // Build shape properties with transform and geometry
     let sp_pr = p::sp_pr()
-        .with_child(a::xfrm(
+        .with_child(a::xfrm_rotated(
             pt_to_emu(tb.frame.x_pt),
             pt_to_emu(tb.frame.y_pt),
             pt_to_emu(tb.frame.w_pt),
             pt_to_emu(tb.frame.h_pt),
+            tb.rotation_deg,
         ))
         .with_child(a::prst_geom("rect"));
 
@@ -364,11 +365,12 @@ pub fn lower_picture(
 
     // Build shape properties with transform and preset geometry (required for PowerPoint)
     let sp_pr = p::sp_pr()
-        .with_child(a::xfrm(
+        .with_child(a::xfrm_rotated(
             pt_to_emu(pic.frame.x_pt),
             pt_to_emu(pic.frame.y_pt),
             pt_to_emu(pic.frame.w_pt),
             pt_to_emu(pic.frame.h_pt),
+            pic.rotation_deg,
         ))
         .with_child(a::prst_geom("rect"));
 
@@ -389,6 +391,9 @@ pub fn lower_picture(
 const fn is_phantom_run(run: &TextRun) -> bool {
     !run.is_line_break && run.text.is_empty()
 }
+
+/// The size of a gap cell's paragraph mark: the smallest OOXML allows.
+const GAP_FONT_PT: f64 = 1.0;
 
 /// Largest font among runs that actually render content in `row` (0 when
 /// the row has none).
@@ -422,6 +427,9 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     if row_font > 0.0 {
         return Some(row_font);
     }
+    if gap_row(row) {
+        return Some(GAP_FONT_PT);
+    }
     let table_font = tbl
         .grid
         .iter()
@@ -430,10 +438,21 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     (table_font > 0.0).then_some(table_font)
 }
 
+/// Whether a row is a gap typst left between rows: its cells are gaps, or
+/// parts of cells spanning it. It is as thin as its marks let it be, so
+/// every mark in it, a spanning cell's included, is [`GAP_FONT_PT`].
+fn gap_row(row: &[TableCell]) -> bool {
+    row.iter().any(|cell| cell.gap)
+        && row.iter().all(|cell| cell.gap || cell.h_merge || cell.v_merge)
+}
+
 /// Font-height budget for this row. A vertically merged cell's line box
 /// belongs to the whole span, so distribute its budget across the covered
 /// rows. Continuations must not each gain an ordinary empty row's font floor.
 fn row_max_font_pt(tbl: &Table, row_idx: usize, row: &[TableCell]) -> f64 {
+    if gap_row(row) {
+        return GAP_FONT_PT;
+    }
     let fallback =
         row_phantom_font_pt(tbl, row).unwrap_or_else(|| row_declared_font_pt(row));
     row.iter()
@@ -609,7 +628,8 @@ pub fn lower_table(
             row_phantom_font_pt(tbl, row).map(|_| row_max_font_pt(tbl, row_idx, row));
         let mut tr = a::tr(pt_to_emu(emitted_row_height_pt(tbl, row_idx, row)));
         for cell in row {
-            tr = tr.with_child(lower_table_cell(cell, rels, phantom_font_pt));
+            let font = if cell.gap { Some(GAP_FONT_PT) } else { phantom_font_pt };
+            tr = tr.with_child(lower_table_cell(cell, rels, font));
         }
         tr = tr.with_child(a::tr_row_id_ext(10000 + row_idx as u32));
         tbl_elem = tbl_elem.with_child(tr);
@@ -850,7 +870,8 @@ pub fn lower_table_for_placeholder_with_type(
             row_phantom_font_pt(tbl, row).map(|_| row_max_font_pt(tbl, row_idx, row));
         let mut tr = a::tr(pt_to_emu(emitted_row_height_pt(tbl, row_idx, row)));
         for cell in row {
-            tr = tr.with_child(lower_table_cell(cell, rels, phantom_font_pt));
+            let font = if cell.gap { Some(GAP_FONT_PT) } else { phantom_font_pt };
+            tr = tr.with_child(lower_table_cell(cell, rels, font));
         }
         tr = tr.with_child(a::tr_row_id_ext(10000 + row_idx as u32));
         tbl_elem = tbl_elem.with_child(tr);
@@ -1016,7 +1037,7 @@ fn build_cell_props(cell: &TableCell) -> Element {
 
     // Fill color
     if let Some(rgb) = cell.fill {
-        builder = builder.solid_fill(rgb.r, rgb.g, rgb.b);
+        builder = builder.solid_fill_alpha(rgb.r, rgb.g, rgb.b, cell.fill_alpha);
     }
 
     // Borders
@@ -1051,7 +1072,7 @@ fn border_side(side: &crate::model::BorderSide) -> Element {
     }
     let (r, g, b) = side.color.map_or((0, 0, 0), |c| (c.r, c.g, c.b));
     a::with_dash(
-        a::border_line(pt_to_emu(side.width_pt).max(1), r, g, b),
+        a::border_line_alpha(pt_to_emu(side.width_pt).max(1), r, g, b, side.alpha),
         side.dash.as_ref(),
         side.cap,
     )
@@ -1095,11 +1116,12 @@ pub fn lower_shape(
 
     // A line flipped both ways runs from the frame's bottom-right corner
     // to its top-left, and its dashes start there.
-    let xfrm = a::xfrm(
+    let xfrm = a::xfrm_rotated(
         pt_to_emu(shape.frame.x_pt),
         pt_to_emu(shape.frame.y_pt),
         pt_to_emu(shape.frame.w_pt),
         pt_to_emu(shape.frame.h_pt),
+        shape.rotation_deg,
     );
     let xfrm = if shape.reversed {
         xfrm.with_attr("flipH", "1").with_attr("flipV", "1")
@@ -1114,22 +1136,24 @@ pub fn lower_shape(
     if let Some(fill) = &shape.fill
         && let Some(rgb) = fill.color
     {
-        sp_pr = sp_pr.with_child(a::solid_fill_rgb(rgb.r, rgb.g, rgb.b));
+        sp_pr = sp_pr.with_child(a::solid_fill_rgba(rgb.r, rgb.g, rgb.b, fill.alpha));
     }
 
     // Add stroke
     if let Some(stroke) = &shape.stroke {
         let (r, g, b) = stroke.color.map_or((0, 0, 0), |c| (c.r, c.g, c.b));
         sp_pr = sp_pr.with_child(a::with_dash(
-            a::ln_with_fill(pt_to_emu(stroke.width_pt), r, g, b),
+            a::ln_with_fill_alpha(pt_to_emu(stroke.width_pt), r, g, b, stroke.alpha),
             stroke.dash.as_ref(),
             stroke.cap,
         ));
     }
 
-    let mut sp = p::sp()
-        .with_child(p::nv_sp_pr(shape_id, &name).build())
-        .with_child(sp_pr);
+    let mut nv_sp_pr = p::nv_sp_pr(shape_id, &name);
+    if let Some(link) = &shape.link {
+        nv_sp_pr = nv_sp_pr.with_click(shape_click(link, rels));
+    }
+    let mut sp = p::sp().with_child(nv_sp_pr.build()).with_child(sp_pr);
 
     // Add text body if paragraphs are present
     if let Some(ref paragraphs) = shape.paragraphs {
@@ -1307,7 +1331,7 @@ pub fn lower_text_run(run: &TextRun, rels: &mut RelationshipManager) -> Element 
 
     // Color
     if let Some(rgb) = run.style.color {
-        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+        r_pr = r_pr.solid_fill_alpha(rgb.r, rgb.g, rgb.b, run.style.alpha);
     }
 
     if let Some(spacing) = run.style.spacing_pt {
@@ -1349,6 +1373,24 @@ fn link_click(
     }
 }
 
+/// A shape's click action over its relationship (`a:hlinkClick` in its
+/// `p:cNvPr`): an external URL, or a jump to another slide of the deck.
+fn shape_click(link: &Hyperlink, rels: &mut RelationshipManager) -> Element {
+    let click = Element::empty(Some("a"), "hlinkClick");
+    match link {
+        Hyperlink::Url(url) => {
+            let r_id = rels.add(RelType::Hyperlink, url.clone(), true);
+            click.with_ns_attr("r", "id", r_id)
+        }
+        Hyperlink::Slide { slide } => {
+            let r_id = rels.add(RelType::Slide, slide_target(*slide), false);
+            click
+                .with_ns_attr("r", "id", r_id)
+                .with_attr("action", "ppaction://hlinksldjump")
+        }
+    }
+}
+
 /// The target of a relationship from a slide to slide `number` (from 1),
 /// relative to the slides' folder, as `PowerPoint` writes it.
 pub fn slide_target(number: usize) -> String {
@@ -1367,7 +1409,7 @@ pub const MATH_FONT: &str = "Cambria Math";
 fn lower_math(math: &MathZone, run: &TextRun) -> Element {
     let mut r_pr = a::r_pr().lang("en-US").sz(pt_to_hundredths(run.style.size_pt));
     if let Some(rgb) = run.style.color {
-        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+        r_pr = r_pr.solid_fill_alpha(rgb.r, rgb.g, rgb.b, run.style.alpha);
     }
     let r_pr = super::serialize_fragment(&r_pr.latin(MATH_FONT).build());
     let omml = math.omml.replace("<a:rPr/>", &r_pr);
@@ -1631,9 +1673,9 @@ fn lower_text_run_with_defaults(
     }
 
     if let Some(rgb) = run.style.color
-        && template_style.color != Some(rgb)
+        && (template_style.color != Some(rgb) || run.style.alpha.is_some_and(|a| a < 255))
     {
-        r_pr = r_pr.solid_fill(rgb.r, rgb.g, rgb.b);
+        r_pr = r_pr.solid_fill_alpha(rgb.r, rgb.g, rgb.b, run.style.alpha);
     }
 
     if let Some(spacing) = run.style.spacing_pt {
@@ -1819,6 +1861,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1858,6 +1901,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1892,6 +1936,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -1902,6 +1947,27 @@ mod tests {
         assert!(xml.contains("<a:hlinkClick"));
         assert!(xml.contains("r:id=\"rId1\""));
         assert_eq!(rels.len(), 1);
+    }
+
+    #[test]
+    fn lower_text_run_writes_a_see_through_colour() {
+        let run = TextRun {
+            text: "Faint".to_string(),
+            style: TextStyle {
+                color: Some(Rgb { r: 0, g: 0, b: 0 }),
+                alpha: Some(102),
+                ..default_text_style()
+            },
+            ..TextRun::default()
+        };
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_text_run(&run, &mut rels));
+        assert!(
+            xml.contains(
+                r#"<a:solidFill><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:solidFill>"#
+            ),
+            "{xml}"
+        );
     }
 
     #[test]
@@ -2043,6 +2109,7 @@ mod tests {
             autofit: true,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let body_levels = [BodyLevelStyle {
             font: Some("Georgia".to_string()),
@@ -2110,6 +2177,7 @@ mod tests {
             autofit: true,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let explicit = TextBox {
             autostyle: false,
@@ -2177,6 +2245,7 @@ mod tests {
             autofit: true,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let body_levels = [BodyLevelStyle {
             font: Some("Georgia".to_string()),
@@ -2242,6 +2311,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let body_levels = [BodyLevelStyle {
             bullet_char: Some('•'),
@@ -2292,6 +2362,7 @@ mod tests {
             autofit: false,
             insets: None,
             fallback: None,
+            rotation_deg: 0.0,
         };
         let style_ctx = PlaceholderTextStyleContext {
             template_style: None,
@@ -2328,6 +2399,7 @@ mod tests {
             natural_w_pt: None,
             natural_h_pt: None,
             alt: Some("Test image".to_string()),
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2678,6 +2750,83 @@ mod tests {
     }
 
     #[test]
+    fn a_row_of_gaps_is_as_thin_as_typst_drew_it() {
+        // Gaps take no font from the table's text: their marks are 1 pt,
+        // in a row of gaps and in a gap column beside text alike.
+        let gap = TableCell {
+            paragraphs: vec![Paragraph::default()],
+            gap: true,
+            margins: Some(crate::model::CellMargins::default()),
+            ..Default::default()
+        };
+        let mut tbl = table_with_grid(vec![
+            vec![sized_cell("A", 18.0), gap.clone(), sized_cell("B", 18.0)],
+            vec![gap.clone(), gap.clone(), gap.clone()],
+            vec![sized_cell("C", 18.0), gap.clone(), sized_cell("D", 18.0)],
+        ]);
+        tbl.col_widths_pt = vec![50.0, 6.0, 50.0];
+        tbl.row_heights_pt = vec![30.0, 6.0, 30.0];
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        assert_eq!(xml.matches("<a:endParaRPr lang=\"en-US\" sz=\"100\"").count(), 5);
+        assert!(xml.contains("<a:tr h=\"76200\">"), "the gap row keeps 6pt:\n{xml}");
+        // The frame: two 30pt rows and the 6pt gap.
+        assert_eq!(estimate_table_frame_height(&tbl), pt_to_emu(66.0));
+
+        // A cell spanning the gap row writes its mark there at 1 pt too: a
+        // mark sized from the cell's own text would make the row taller.
+        let covered = TableCell {
+            paragraphs: vec![Paragraph::default()],
+            v_merge: true,
+            margins: Some(crate::model::CellMargins::default()),
+            ..Default::default()
+        };
+        let mut tall = sized_cell("A", 20.0);
+        tall.row_span = 3;
+        let mut tbl = table_with_grid(vec![
+            vec![tall, gap.clone(), sized_cell("B", 20.0)],
+            vec![covered.clone(), gap.clone(), gap.clone()],
+            vec![covered, gap.clone(), sized_cell("D", 20.0)],
+        ]);
+        tbl.col_widths_pt = vec![50.0, 2.0, 50.0];
+        tbl.row_heights_pt = vec![30.0, 2.0, 30.0];
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        let rows: Vec<&str> = xml.split("<a:tr ").skip(1).collect();
+        assert!(rows[1].starts_with("h=\"25400\">"), "the gap row keeps 2pt:\n{xml}");
+        assert_eq!(rows[1].matches("<a:endParaRPr").count(), 3, "{xml}");
+        assert_eq!(
+            rows[1].matches("<a:endParaRPr lang=\"en-US\" sz=\"100\"").count(),
+            3,
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn lower_table_writes_a_see_through_cell_fill() {
+        let tbl = Table {
+            frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 100.0, h_pt: 20.0 },
+            grid: vec![vec![TableCell {
+                fill: Some(Rgb { r: 0, g: 0x80, b: 0 }),
+                fill_alpha: Some(51),
+                ..Default::default()
+            }]],
+            col_widths_pt: vec![100.0],
+            row_heights_pt: vec![20.0],
+            ..Default::default()
+        };
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        assert!(
+            xml.contains(
+                r#"<a:solidFill><a:srgbClr val="008000"><a:alpha val="20000"/></a:srgbClr></a:solidFill>"#
+            ),
+            "{xml}"
+        );
+    }
+
+    #[test]
     fn test_lower_table_with_style_id() {
         let tbl = Table {
             frame: Frame { x_pt: 100.0, y_pt: 100.0, w_pt: 400.0, h_pt: 100.0 },
@@ -2732,11 +2881,16 @@ mod tests {
                 color: Some(Rgb { r: 0, g: 0, b: 0 }),
                 ..Stroke::default()
             }),
-            fill: Some(Fill { color: Some(Rgb { r: 255, g: 255, b: 0 }) }),
+            fill: Some(Fill {
+                color: Some(Rgb { r: 255, g: 255, b: 0 }),
+                alpha: None,
+            }),
             corner_radius_pt: None,
             reversed: false,
             paragraphs: None,
             text_style: None,
+            rotation_deg: 0.0,
+            link: None,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2752,6 +2906,52 @@ mod tests {
     }
 
     #[test]
+    fn lower_shape_writes_its_click_action() {
+        let lower = |link: Option<Hyperlink>| {
+            let shape = Shape {
+                frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 40.0, h_pt: 20.0 },
+                kind: ShapeKind::Rect,
+                stroke: None,
+                fill: Some(Fill {
+                    color: Some(Rgb { r: 255, g: 255, b: 255 }),
+                    alpha: Some(0),
+                }),
+                corner_radius_pt: None,
+                reversed: false,
+                paragraphs: None,
+                text_style: None,
+                rotation_deg: 0.0,
+                link,
+            };
+            let mut ids = ShapeIdAllocator::new();
+            let mut rels = RelationshipManager::new();
+            let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+            (xml, serialize_fragment(&rels.to_rels_element()))
+        };
+        let (xml, rels) = lower(Some(Hyperlink::Url("https://example.com".into())));
+        assert!(
+            xml.contains(
+                r#"<p:cNvPr id="1" name="Shape 1"><a:hlinkClick r:id="rId1"/></p:cNvPr>"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            rels.contains(r#"Target="https://example.com" TargetMode="External""#),
+            "{rels}"
+        );
+        let (xml, rels) = lower(Some(Hyperlink::Slide { slide: 3 }));
+        assert!(
+            xml.contains(
+                r#"<a:hlinkClick r:id="rId1" action="ppaction://hlinksldjump"/>"#
+            ),
+            "{xml}"
+        );
+        assert!(rels.contains(r#"Target="slide3.xml""#), "{rels}");
+        let (xml, _) = lower(None);
+        assert!(!xml.contains("hlinkClick"), "{xml}");
+    }
+
+    #[test]
     fn lower_shape_writes_dash_after_the_fill() {
         let lower = |dash: LineDash, cap: LineCap| {
             let shape = Shape {
@@ -2762,12 +2962,15 @@ mod tests {
                     color: Some(Rgb { r: 0x12, g: 0x34, b: 0x56 }),
                     dash: Some(dash),
                     cap: Some(cap),
+                    alpha: None,
                 }),
                 fill: None,
                 corner_radius_pt: None,
                 reversed: false,
                 paragraphs: None,
                 text_style: None,
+                rotation_deg: 0.0,
+                link: None,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2794,6 +2997,57 @@ mod tests {
     }
 
     #[test]
+    fn lower_shape_writes_see_through_fills_and_strokes() {
+        let shape = Shape {
+            frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 100.0, h_pt: 50.0 },
+            kind: ShapeKind::Rect,
+            stroke: Some(Stroke {
+                width_pt: 2.0,
+                color: Some(Rgb { r: 0, g: 0, b: 0xff }),
+                alpha: Some(64),
+                ..Stroke::default()
+            }),
+            fill: Some(Fill {
+                color: Some(Rgb { r: 0xff, g: 0, b: 0 }),
+                alpha: Some(128),
+            }),
+            corner_radius_pt: None,
+            reversed: false,
+            paragraphs: None,
+            text_style: None,
+            rotation_deg: 0.0,
+            link: None,
+        };
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+        assert!(
+            xml.contains(
+                r#"<a:solidFill><a:srgbClr val="FF0000"><a:alpha val="50196"/></a:srgbClr></a:solidFill><a:ln"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<a:ln w="25400"><a:solidFill><a:srgbClr val="0000FF"><a:alpha val="25098"/></a:srgbClr></a:solidFill></a:ln>"#
+            ),
+            "{xml}"
+        );
+
+        // Opaque, by saying so or not, writes no alpha.
+        let opaque = Shape {
+            fill: Some(Fill {
+                color: Some(Rgb { r: 0xff, g: 0, b: 0 }),
+                alpha: Some(255),
+            }),
+            stroke: None,
+            ..shape
+        };
+        let xml = serialize_fragment(&lower_shape(&opaque, &mut ids, &mut rels));
+        assert!(!xml.contains("a:alpha"), "{xml}");
+    }
+
+    #[test]
     fn lower_shape_flips_a_reversed_line() {
         let lower = |reversed: bool| {
             let shape = Shape {
@@ -2804,12 +3058,15 @@ mod tests {
                     color: Some(Rgb { r: 0, g: 0, b: 0 }),
                     dash: Some(LineDash::Preset(PresetDash::Dash)),
                     cap: Some(LineCap::Flat),
+                    alpha: None,
                 }),
                 fill: None,
                 corner_radius_pt: None,
                 reversed,
                 paragraphs: None,
                 text_style: None,
+                rotation_deg: 0.0,
+                link: None,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2831,11 +3088,18 @@ mod tests {
             color: Some(Rgb { r: 0, g: 0, b: 0 }),
             dash: Some(LineDash::Preset(PresetDash::Dash)),
             cap: Some(LineCap::Flat),
+            alpha: None,
         };
         let xml = serialize_fragment(&border_side(&side));
         assert_eq!(
             xml,
             r#"<a:ln w="12700" cap="flat"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln>"#
+        );
+
+        let see_through = BorderSide { alpha: Some(191), ..side };
+        assert_eq!(
+            serialize_fragment(&border_side(&see_through)),
+            r#"<a:ln w="12700" cap="flat"><a:solidFill><a:srgbClr val="000000"><a:alpha val="74902"/></a:srgbClr></a:solidFill><a:prstDash val="dash"/></a:ln>"#
         );
     }
 
@@ -2855,6 +3119,8 @@ mod tests {
                 reversed: false,
                 paragraphs: None,
                 text_style: None,
+                rotation_deg: 0.0,
+                link: None,
             };
 
             let mut ids = ShapeIdAllocator::new();
@@ -3120,6 +3386,55 @@ mod tests {
     }
 
     #[test]
+    fn lowered_items_keep_their_turn() {
+        let frame = Frame { x_pt: 10.0, y_pt: 20.0, w_pt: 100.0, h_pt: 50.0 };
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let shape = Shape {
+            frame,
+            kind: ShapeKind::Rect,
+            stroke: None,
+            fill: None,
+            corner_radius_pt: None,
+            reversed: true,
+            paragraphs: None,
+            text_style: None,
+            rotation_deg: 30.0,
+            link: None,
+        };
+        let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+        assert!(
+            xml.contains(r#"<a:xfrm rot="1800000" flipH="1" flipV="1"><a:off x="127000" y="254000"/>"#),
+            "{xml}"
+        );
+        let pic = Picture {
+            frame,
+            media_id: 0,
+            fit: ImageFit::Stretch,
+            natural_w_pt: None,
+            natural_h_pt: None,
+            alt: None,
+            // Counterclockwise is the rest of a clockwise turn.
+            rotation_deg: -90.0,
+        };
+        let xml = serialize_fragment(&lower_picture(&pic, &mut ids, &mut rels, "x.png"));
+        assert!(xml.contains(r#"<a:xfrm rot="16200000">"#), "{xml}");
+        let tb = TextBox {
+            frame,
+            rotation_deg: 360.0 + 12.5,
+            ..TextBox::default()
+        };
+        let xml = serialize_fragment(&lower_textbox(&tb, &mut ids, &mut rels, None));
+        assert!(xml.contains(r#"<a:xfrm rot="750000">"#), "{xml}");
+        // Upright, or a full turn, writes none.
+        for upright in [0.0, 360.0, -720.0] {
+            let tb = TextBox { frame, rotation_deg: upright, ..TextBox::default() };
+            let xml = serialize_fragment(&lower_textbox(&tb, &mut ids, &mut rels, None));
+            assert!(xml.contains("<a:xfrm><a:off"), "{xml}");
+        }
+    }
+
+    #[test]
     fn test_lower_picture_contain_mode() {
         let pic = Picture {
             frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 160.0, h_pt: 90.0 },
@@ -3128,6 +3443,7 @@ mod tests {
             natural_w_pt: Some(100.0), // square image
             natural_h_pt: Some(100.0),
             alt: None,
+            rotation_deg: 0.0,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -3150,6 +3466,7 @@ mod tests {
             natural_w_pt: Some(100.0), // square
             natural_h_pt: Some(100.0),
             alt: None,
+            rotation_deg: 0.0,
         };
         let ph_frame = Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 160.0, h_pt: 90.0 };
 

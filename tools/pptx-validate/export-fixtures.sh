@@ -31,8 +31,9 @@ trap 'rm -rf "$root"' EXIT
 cp -R "$fixtures/." "$root/"
 mkdir -p "$out"
 
+# export_deck REL OUT [ARGS...]: further arguments go to `typst compile`.
 export_deck() {
-  "$typst" compile --root "$root" --ignore-system-fonts --format pptx "$root/$1" "$2"
+  "$typst" compile --root "$root" --ignore-system-fonts --format pptx "${@:3}" "$root/$1" "$2"
 }
 
 export_deck templates/basic.typ "$root/templates/basic.pptx"
@@ -52,21 +53,34 @@ PY
 
 failed=0
 count=0
+
+# export_twice REL OUT [ARGS...]: exports to OUT.pptx, and checks a second
+# export is byte-identical.
+export_twice() {
+  local rel=$1 deck=$2
+  shift 2
+  export_deck "$rel" "$deck.pptx" "$@"
+  export_deck "$rel" "$deck.again.pptx" "$@"
+  if ! cmp -s "$deck.pptx" "$deck.again.pptx"; then
+    echo "error: two exports of $rel $* differ" >&2
+    failed=1
+  fi
+  rm "$deck.again.pptx"
+  count=$((count + 1))
+}
+
 while IFS= read -r rel; do
   case "$rel" in
     deck.typ | templates/frames.typ | templates/slides.typ) continue ;;
   esac
   name=$(echo "${rel%.typ}" | tr '/' '-')
   echo "--- $rel"
-  export_deck "$rel" "$out/$name.pptx"
-  export_deck "$rel" "$out/$name.again.pptx"
-  if ! cmp -s "$out/$name.pptx" "$out/$name.again.pptx"; then
-    echo "error: two exports of $rel differ" >&2
-    failed=1
-  fi
-  rm "$out/$name.again.pptx"
-  count=$((count + 1))
+  export_twice "$rel" "$out/$name"
 done < <(cd "$root" && find . -name '*.typ' | sed 's|^\./||' | sort)
+
+# Some of the pages fixture's pages, as `--pages` exports them.
+echo "--- flow/pages.typ --pages 1,3,5-6"
+export_twice flow/pages.typ "$out/flow-pages-some" --pages 1,3,5-6
 
 echo "$count decks in $out"
 exit $failed

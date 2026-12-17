@@ -58,6 +58,28 @@ pub fn xfrm(x: Emu, y: Emu, cx: Emu, cy: Emu) -> Element {
         .with_child(ext(cx, cy))
 }
 
+/// Create `a:xfrm` element turned `degrees` clockwise about its centre
+/// (`@rot`, in 60000ths of a degree); 0 writes no turn.
+#[must_use]
+pub fn xfrm_rotated(x: Emu, y: Emu, cx: Emu, cy: Emu, degrees: f64) -> Element {
+    let xfrm = xfrm(x, y, cx, cy);
+    match rotation_angle(degrees) {
+        0 => xfrm,
+        rot => xfrm.with_attr("rot", rot.to_string()),
+    }
+}
+
+/// A clockwise turn as `ST_Angle`: 60000ths of a degree, from 0 up to a
+/// full turn.
+#[allow(clippy::cast_possible_truncation)] // within a full turn
+fn rotation_angle(degrees: f64) -> i64 {
+    const TURN: i64 = 360 * 60_000;
+    if !degrees.is_finite() {
+        return 0;
+    }
+    ((degrees * 60_000.0).round() as i64).rem_euclid(TURN)
+}
+
 /// Create `a:prstGeom` element (preset geometry).
 #[must_use]
 pub fn prst_geom(preset: &str) -> Element {
@@ -104,6 +126,31 @@ pub fn solid_fill_rgb(r: u8, g: u8, b: u8) -> Element {
     Element::new(Some(A), "solidFill").with_child(srgb_clr(r, g, b))
 }
 
+/// Create `a:srgbClr` element (RGB color) that is `alpha` opaque, out of
+/// 255 (`a:alpha`); `None` or 255 is opaque.
+#[must_use]
+pub fn srgb_clr_alpha(r: u8, g: u8, b: u8, alpha: Option<u8>) -> Element {
+    match alpha.filter(|&a| a < 255) {
+        Some(a) => srgb_clr(r, g, b).with_child(
+            Element::empty(Some(A), "alpha").with_attr("val", alpha_percent(a)),
+        ),
+        None => srgb_clr(r, g, b),
+    }
+}
+
+/// Create `a:solidFill` element with an RGB color `alpha` opaque, out of
+/// 255; `None` or 255 is opaque.
+#[must_use]
+pub fn solid_fill_rgba(r: u8, g: u8, b: u8, alpha: Option<u8>) -> Element {
+    Element::new(Some(A), "solidFill").with_child(srgb_clr_alpha(r, g, b, alpha))
+}
+
+/// An alpha out of 255 as `ST_PositiveFixedPercentage`: thousandths of a
+/// percent, so 100000 is opaque.
+fn alpha_percent(alpha: u8) -> String {
+    ((u32::from(alpha) * 100_000 + 127) / 255).to_string()
+}
+
 /// Create `a:noFill` element.
 #[must_use]
 pub const fn no_fill() -> Element {
@@ -124,6 +171,19 @@ pub fn ln(width_emu: Emu) -> Element {
 #[must_use]
 pub fn ln_with_fill(width_emu: Emu, r: u8, g: u8, b: u8) -> Element {
     ln(width_emu).with_child(solid_fill_rgb(r, g, b))
+}
+
+/// Create `a:ln` element with a color `alpha` opaque, out of 255; `None`
+/// or 255 is opaque.
+#[must_use]
+pub fn ln_with_fill_alpha(
+    width_emu: Emu,
+    r: u8,
+    g: u8,
+    b: u8,
+    alpha: Option<u8>,
+) -> Element {
+    ln(width_emu).with_child(solid_fill_rgba(r, g, b, alpha))
 }
 
 /// Give a line (`a:ln`, or a table cell's `a:lnL` etc., which already holds
@@ -791,6 +851,14 @@ impl RPrBuilder {
         self
     }
 
+    /// Add solid fill color `alpha` opaque, out of 255; `None` or 255 is
+    /// opaque.
+    #[must_use]
+    pub fn solid_fill_alpha(mut self, r: u8, g: u8, b: u8, alpha: Option<u8>) -> Self {
+        self.children.push(solid_fill_rgba(r, g, b, alpha));
+        self
+    }
+
     /// Add hyperlink click action. The link keeps the run's own colour
     /// (`ahyp:hlinkClr val="tx"`, written as `PowerPoint` writes it);
     /// without it, `PowerPoint` draws linked text in the theme's hyperlink
@@ -1110,6 +1178,13 @@ impl TcPrBuilder {
         self
     }
 
+    /// Add solid fill `alpha` opaque, out of 255; `None` or 255 is opaque.
+    #[must_use]
+    pub fn solid_fill_alpha(mut self, r: u8, g: u8, b: u8, alpha: Option<u8>) -> Self {
+        self.fill = Some(solid_fill_rgba(r, g, b, alpha));
+        self
+    }
+
     /// Add left border.
     #[must_use]
     pub fn ln_l(mut self, border: Element) -> Self {
@@ -1179,9 +1254,22 @@ impl TcPrBuilder {
 /// (`<a:lnL w="...">` etc.).
 #[must_use]
 pub fn border_line(width_emu: Emu, r: u8, g: u8, b: u8) -> Element {
+    border_line_alpha(width_emu, r, g, b, None)
+}
+
+/// A table border line whose colour is `alpha` opaque, out of 255; `None`
+/// or 255 is opaque.
+#[must_use]
+pub fn border_line_alpha(
+    width_emu: Emu,
+    r: u8,
+    g: u8,
+    b: u8,
+    alpha: Option<u8>,
+) -> Element {
     Element::new(Some(A), "ln")
         .with_attr("w", width_emu.to_string())
-        .with_child(solid_fill_rgb(r, g, b))
+        .with_child(solid_fill_rgba(r, g, b, alpha))
 }
 
 /// A border side with no line (`a:noFill`), so neither a table style nor an

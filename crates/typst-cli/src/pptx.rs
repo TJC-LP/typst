@@ -17,6 +17,7 @@ use typst::World;
 use typst::diag::{
     At, HintedStrResult, SourceDiagnostic, SourceResult, StrResult, Warned,
 };
+use typst::layout::PageRanges;
 use typst::syntax::Span;
 use typst_layout::PagedDocument;
 use typst_pptx::PptxOptions;
@@ -28,8 +29,8 @@ use crate::args::pptx::{
     PptxVerifyCommand,
 };
 use crate::args::{
-    Command, CompileArgs, DiagnosticFormat, Input, Output, OutputFormat, ProcessArgs,
-    WorldArgs,
+    Command, CompileArgs, DiagnosticFormat, Input, Output, OutputFormat, Pages,
+    ProcessArgs, WorldArgs,
 };
 use crate::compile::{CompileConfig, print_diagnostics};
 use crate::world::SystemWorld;
@@ -79,7 +80,8 @@ pub fn export_paged(
     document: &PagedDocument,
     config: &CompileConfig,
 ) -> Warned<SourceResult<Vec<Output>>> {
-    let options = pptx_options(config.creation_timestamp, config.ppi);
+    let options =
+        pptx_options(config.creation_timestamp, config.ppi, config.pages.clone());
     let Warned { output, warnings } = typst_pptx::export(document, &options);
     let output = output.and_then(|buffer| {
         config
@@ -147,7 +149,8 @@ fn export(command: &'static PptxExportCommand) -> HintedStrResult<()> {
             DateTime::from_timestamp(time, 0).ok_or("creation timestamp is out of range")
         })
         .transpose()?;
-    let options = pptx_options(timestamp, command.ppi);
+    let pages = page_ranges(command.pages.as_deref());
+    let options = pptx_options(timestamp, command.ppi, pages.clone());
     let pptx =
         typst_pptx::pptx(&document, &options).map_err(|err| eco_format!("{err}"))?;
     warnings.extend(pptx.report.warnings());
@@ -159,11 +162,11 @@ fn export(command: &'static PptxExportCommand) -> HintedStrResult<()> {
     let mut report = None;
     if wants_verify {
         report = Some(
-            verify_pptx_bytes(&document, &pptx.bytes)
+            verify_pptx_bytes(&document, &pptx.bytes, pages.as_ref())
                 .map_err(|err| eco_format!("failed to verify the deck ({err:#})"))?,
         );
     } else {
-        match text_accounting(&document, &pptx.bytes) {
+        match text_accounting(&document, &pptx.bytes, pages.as_ref()) {
             Ok(section) => errors.extend(section.missing.iter().map(|missing| {
                 SourceDiagnostic::error(
                     Span::detached(),
@@ -220,7 +223,8 @@ fn verify(command: &'static PptxVerifyCommand) -> HintedStrResult<()> {
         }
     };
 
-    let report = verify_pptx_bytes(&document, &bytes)
+    let pages = page_ranges(command.pages.as_deref());
+    let report = verify_pptx_bytes(&document, &bytes, pages.as_ref())
         .map_err(|err| eco_format!("failed to verify {} ({err:#})", deck.display()))?;
 
     print_diagnostics(&world, &[], &warnings, command.process.diagnostic_format)
@@ -313,11 +317,22 @@ fn fail(
     Ok(())
 }
 
-fn pptx_options(timestamp: Option<DateTime<Utc>>, ppi: Option<f64>) -> PptxOptions {
+fn pptx_options(
+    timestamp: Option<DateTime<Utc>>,
+    ppi: Option<f64>,
+    pages: Option<PageRanges>,
+) -> PptxOptions {
     PptxOptions {
         timestamp: timestamp.map(|time| time.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         pixel_per_pt: ppi.map_or(PptxOptions::default().pixel_per_pt, |ppi| ppi / 72.0),
+        pages,
     }
+}
+
+/// The page ranges a `--pages` argument selects, as `typst compile` reads
+/// them.
+fn page_ranges(pages: Option<&[Pages]>) -> Option<PageRanges> {
+    pages.map(|pages| PageRanges::new(pages.iter().map(|r| r.0.clone()).collect()))
 }
 
 fn print_verify_report(input: &Path, deck: &Path, report: &VerifyReport) {
