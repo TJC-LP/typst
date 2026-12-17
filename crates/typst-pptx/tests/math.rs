@@ -525,44 +525,157 @@ fn adversarial_equations_stay_where_typst_set_them() {
     assert!(!wrapped(&deck), "{:?}", deck.report.issues);
 }
 
+/// A shape that links: where it goes, whether it jumps to a slide, and
+/// its frame in pt.
+type LinkShape = (String, bool, (f64, f64, f64, f64));
+
+/// The shapes on slide `n` that a click follows (`p:cNvPr/a:hlinkClick`):
+/// where each goes (its relationship's target), whether it jumps to a
+/// slide, and its frame in pt.
+fn link_shapes(deck: &Deck, n: usize) -> Vec<LinkShape> {
+    let rels = deck.slide_rels(n);
+    support::shapes(&deck.slide(n))
+        .into_iter()
+        .filter_map(|sp| {
+            let c_nv_pr = elements(&sp, "p:cNvPr").into_iter().next()?;
+            let click = elements(&c_nv_pr, "a:hlinkClick").into_iter().next()?;
+            let id = click.split("r:id=\"").nth(1)?.split('"').next()?.to_string();
+            let target = rels
+                .split("<Relationship ")
+                .find(|r| r.contains(&format!("Id=\"{id}\"")))
+                .and_then(|r| r.split("Target=\"").nth(1))
+                .and_then(|r| r.split('"').next())
+                .unwrap_or_else(|| panic!("no relationship {id} in {rels}"))
+                .to_string();
+            // Clear, so the math or the picture under it shows.
+            assert!(sp.contains(r#"<a:alpha val="0"/>"#), "{sp}");
+            assert!(texts(&sp).is_empty(), "{sp}");
+            Some((target, click.contains("hlinksldjump"), support::frame_pt(&sp)))
+        })
+        .collect()
+}
+
+/// Asserts that each shape on slide `n` a click follows comes after
+/// every text box that holds math in the slide's shape tree: over it, so
+/// a click in a slide show reaches it.
+fn links_over_math(deck: &Deck, n: usize) {
+    let slide = deck.slide(n);
+    let shapes = support::shapes(&slide);
+    let links = |sp: &String| {
+        elements(sp, "p:cNvPr")
+            .first()
+            .is_some_and(|c| c.contains("<a:hlinkClick"))
+    };
+    let math = shapes.iter().rposition(|sp| sp.contains("<a14:m"));
+    let link = shapes.iter().position(links);
+    let (Some(math), Some(link)) = (math, link) else {
+        panic!("no math or no shape that links on slide {n}: {slide}");
+    };
+    assert!(link > math, "a shape that links is under the math: {slide}");
+}
+
 #[test]
-fn an_equation_in_a_link_stays_as_its_linked_glyphs() {
-    // In a line or on its own, its glyphs as text, each with the link.
+fn an_equation_in_a_link_is_math_under_a_shape_that_links() {
+    // In a line or on its own: math, with a clear shape over it that
+    // goes where the link goes; Office Math itself holds no link.
     let deck = deck(
         "See #link(\"https://example.com\")[$x^2 + 1$] here.\n\
          #link(\"https://example.org\")[$ a / b $]",
     );
     let slide = deck.slide(1);
-    assert!(equations(&slide).is_empty(), "{slide}");
-    assert!(!slide.contains("mc:AlternateContent"), "{slide}");
-    let rels = deck.slide_rels(1);
-    for (glyph, url) in [('𝑥', "https://example.com"), ('𝑎', "https://example.org")]
-    {
-        let id = rels
-            .split("<Relationship ")
-            .find(|r| r.contains(&format!("Target=\"{url}\"")))
-            .and_then(|r| r.split("Id=\"").nth(1))
-            .and_then(|r| r.split('"').next())
-            .unwrap_or_else(|| panic!("no relationship to {url} in {rels}"));
-        let run = elements(&slide, "a:r")
-            .into_iter()
-            .find(|r| texts(r).contains(glyph))
-            .unwrap_or_else(|| panic!("no run {glyph} in {slide}"));
-        assert!(run.contains(&format!("<a:hlinkClick r:id=\"{id}\"")), "{run}");
+    let found = equations(&slide);
+    assert_eq!(found.len(), 2, "{slide}");
+    assert!(found.iter().all(|math| !math.contains("hlinkClick")), "{slide}");
+    assert_eq!(arg(&found[1], "f", "num"), "𝑎");
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    let links = link_shapes(&deck, 1);
+    let targets: Vec<&str> = links.iter().map(|(t, ..)| t.as_str()).collect();
+    assert_eq!(targets, ["https://example.com", "https://example.org"]);
+    // Each as wide and tall as what typst drew of the equation.
+    let (_, _, (_, y1, w1, h1)) = links[0];
+    let (_, _, (_, y2, w2, h2)) = links[1];
+    assert!(w1 > 30.0 && w1 < 80.0 && h1 > 15.0 && h1 < 40.0, "{links:?}");
+    assert!(w2 > 5.0 && w2 < 30.0 && h2 > 30.0 && y2 > y1 + h1, "{links:?}");
+    links_over_math(&deck, 1);
+    // Outside a link, an equation has no shape that links.
+    let deck = self::deck("$ x^2 $");
+    assert!(link_shapes(&deck, 1).is_empty(), "{}", deck.slide(1));
+}
+
+#[test]
+fn a_link_in_an_equation_keeps_its_link() {
+    // A display equation with a link inside it is math, with a clear
+    // shape over what typst links, not over the rest.
+    let deck = deck("$ a + #link(\"https://example.com\")[$b^2$] = c $");
+    let math = equation(&deck);
+    assert_eq!(math_text(&math), "𝑎+𝑏2=𝑐");
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    let links = link_shapes(&deck, 1);
+    assert_eq!(links.len(), 1, "{}", deck.slide(1));
+    let (target, jump, (x, _, w, _)) = &links[0];
+    assert_eq!((target.as_str(), *jump), ("https://example.com", false));
+    assert!(*w < 30.0 && *x > 450.0, "{links:?}");
+
+    // Styled apart (a link coloured by a show rule), the equation is a
+    // picture of it, with the shape over what typst links.
+    let deck = self::deck(
+        "#show link: set text(fill: blue)\n\
+         $ a + #link(\"https://example.com\")[$b^2$] = c $",
+    );
+    assert!(equations(&deck.slide(1)).is_empty(), "{}", deck.slide(1));
+    assert!(deck.slide(1).contains("<p:pic>"), "{}", deck.slide(1));
+    let links = link_shapes(&deck, 1);
+    assert_eq!(links.len(), 1, "{}", deck.slide(1));
+    assert!(links[0].2.2 < 30.0, "{links:?}");
+
+    // In a line, where its glyphs stay text, the glyphs keep the link.
+    let deck = self::deck(
+        "#show link: set text(fill: blue)\n\
+         See $a + #link(\"https://example.com\")[$b$]$ here.",
+    );
+    assert!(link_shapes(&deck, 1).is_empty(), "{}", deck.slide(1));
+    let run = elements(&deck.slide(1), "a:r")
+        .into_iter()
+        .find(|r| texts(r).contains('𝑏'))
+        .unwrap_or_else(|| panic!("no run 𝑏 in {}", deck.slide(1)));
+    assert!(run.contains("<a:hlinkClick"), "{run}");
+}
+
+#[test]
+fn an_equation_that_links_to_a_slide_stays_math() {
+    // A fraction that jumps to another slide: stacked math, as typst
+    // set it, under a clear shape that jumps there.
+    let deck = deck("See #link(<two>)[$1/2$] for the half.\n#pagebreak()\n= Two <two>");
+    let math = equation(&deck);
+    assert_eq!(elements(&math, "m:f").len(), 1, "{math}");
+    for run in elements(&math, "m:r") {
+        assert!(run.contains(r#"sz="2400""#), "{run}");
     }
-    let issue = deck.report.issues.iter().find(|i| i.kind == IssueKind::Math);
-    let issue = issue.unwrap_or_else(|| panic!("{:?}", deck.report.issues));
-    assert!(issue.message.contains("link"), "{}", issue.message);
-    // Outside a link, an equation is math.
-    let math = equation(&self::deck("$ x^2 $"));
-    assert!(!math.contains("hlinkClick"), "{math}");
+    let links = link_shapes(&deck, 1);
+    assert_eq!(links.len(), 1, "{}", deck.slide(1));
+    assert_eq!((links[0].0.as_str(), links[0].1), ("slide2.xml", true));
+    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    links_over_math(&deck, 1);
+
+    // A link to the slide it is on is left off, and its clear shape
+    // with it: in a list item and in a table's cell.
+    for body in [
+        "- item #link(<self>)[$a/b$] <self>",
+        "#table(columns: 2, [#link(<self>)[$1/2$]], [cell]) <self>",
+    ] {
+        let deck = self::deck(body);
+        let slide = deck.slide(1);
+        assert_eq!(equations(&slide).len(), 1, "{body}: {slide}");
+        assert!(!slide.contains("hlinkClick"), "{body}: {slide}");
+        assert!(!slide.contains(r#"<a:alpha val="0"/>"#), "{body}: {slide}");
+    }
 }
 
 #[test]
 fn an_equation_in_an_outline_entry_or_a_reference_stays_math() {
     // The outline lists a heading with an equation, and a reference's
-    // supplement holds one: each is math, without the jump, and the text
-    // around it keeps the jump to the heading's slide.
+    // supplement holds one: each is math, without the jump in it, and the
+    // text around it keeps the jump to the heading's slide.
     let deck = deck(
         "#set heading(numbering: \"1.\")\n\
          #outline()\n#pagebreak()\n\
@@ -591,6 +704,9 @@ fn an_equation_in_an_outline_entry_or_a_reference_stays_math() {
             .find(|r| texts(r).contains(word))
             .unwrap_or_else(|| panic!("no run {word} in {slide}"));
         assert!(run.contains(&format!("<a:hlinkClick r:id=\"{id}\"")), "{run}");
+        // A clear shape over the equation jumps there too.
+        let links = link_shapes(&deck, n);
+        assert!(links.iter().any(|(t, jump, _)| t == to && *jump), "{links:?}");
     }
 }
 
@@ -859,18 +975,45 @@ fn equations_typst_draws_otherwise_but_alike_stay_math() {
             assert!(math_issues(&deck).is_empty(), "{source}: {:?}", math_issues(&deck));
         }
     }
+}
 
-    // An equation typst breaks across pages: math on its first, as
-    // before, not a picture of its first page's part.
+#[test]
+fn an_equation_typst_breaks_across_pages_shows_each_page_s_rows() {
+    // Each slide shows the rows typst set on its page, as typst drew them:
+    // a picture of them, not math with every row, nor its rows again as
+    // text.
     let source = "#set page(width: 300pt, height: 120pt)\n\
                   #show math.equation: set block(breakable: true)\n\
-                  #v(50pt)\n$ a \\ b \\ c \\ d \\ e \\ f \\ g \\ h \\ i $";
+                  #v(50pt)\n$ a &= b \\ c &= d \\ e &= f \\ g &= h \\ i &= j \\ k &= l $\n\
+                  After.";
     let pptx = export(&compile_str(source));
     package::assert_valid(&pptx.bytes, source);
     let deck = Deck::new(pptx);
     assert!(deck.slide_count() >= 2);
-    assert_eq!(equations(&deck.slide(1)).len(), 1, "{}", deck.slide(1));
-    assert!(math_issues(&deck).is_empty(), "{:?}", math_issues(&deck));
+    for n in 1..=deck.slide_count() {
+        let slide = deck.slide(n);
+        assert!(equations(&slide).is_empty(), "{n}: {slide}");
+        assert_eq!(elements(&slide, "p:pic").len(), 1, "{n}: {slide}");
+        let text = texts(&slide);
+        assert!(!text.contains('𝑎') && !text.contains('𝑘'), "{n}: {text}");
+    }
+    assert!(texts(&deck.slide(deck.slide_count())).contains("After."));
+    // Each picture says what it shows, row by row.
+    let pic = &elements(&deck.slide(1), "p:pic")[0];
+    assert!(pic.contains(r#"descr="𝑎=𝑏 𝑐=𝑑"#), "{pic}");
+    let issues = math_issues(&deck);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("breaks across"), "{issues:?}");
+
+    // A link in it: a clear shape over it on the page it is on.
+    let source = "#set page(width: 300pt, height: 120pt)\n\
+                  #show math.equation: set block(breakable: true)\n\
+                  #v(50pt)\n$ a \\ b \\ c \\ d \\ #link(\"https://example.com\")[$e$] \\ f $";
+    let deck = Deck::new(export(&compile_str(source)));
+    let pages: Vec<usize> = (1..=deck.slide_count())
+        .filter(|&n| !link_shapes(&deck, n).is_empty())
+        .collect();
+    assert_eq!(pages, [deck.slide_count()], "{:?}", deck.report.issues);
 }
 
 #[test]
@@ -888,6 +1031,10 @@ fn a_fraction_in_a_line_takes_the_text_s_size() {
         "$x^2$ here",
         "$sum_i x$ here",
         "$display(1/2)$ here",
+        "$(1/2)/(3/4)$ of the total",
+        "- $(1/2)/(3/4)$ of the total",
+        "#table(columns: 2, [$(a/b)/(c/d)$], [x])",
+        "$1/(1/2)$ of the total",
     ] {
         let deck = self::deck(body);
         let math = equation(&deck);
@@ -904,6 +1051,8 @@ fn a_fraction_in_a_line_takes_the_text_s_size() {
         "- $1/2$ of the total",
         "#table(columns: 2, [$1/2$], [x])",
         "$1/2$ #text(size: 12pt)[small after]",
+        "$(1/2)/(3/4)$",
+        "- $(1/2)/(3/4)$ of the total",
     ] {
         let source =
             format!("#show math.equation: set text(font: \"Libertinus Serif\")\n{body}");
@@ -917,5 +1066,131 @@ fn a_fraction_in_a_line_takes_the_text_s_size() {
         self::deck("#show math.equation: set text(size: 20pt)\n$1/2$ of the total");
     for run in elements(&equation(&deck), "m:r") {
         assert!(run.contains(r#"sz="2000""#), "{run}");
+    }
+}
+
+/// The text of each math run (`m:t`) in `xml`, and whether it is normal
+/// text (`m:nor`).
+fn math_runs(xml: &str) -> Vec<(String, bool)> {
+    elements(xml, "m:r")
+        .iter()
+        .map(|run| (math_text(run), run.contains("<m:nor/>")))
+        .collect()
+}
+
+#[test]
+fn operators_beside_text_or_at_a_start_keep_typst_s_spaces() {
+    // An operator beside quoted text (a unit) is normal text with the
+    // spaces typst puts around it: medium ones around a binary operator,
+    // thick ones around a relation. A relation at the start of the
+    // equation is spaced on its right only, as typst spaces it.
+    let deck = deck("Water $= 18 \"g\" times 16 = 288 \"g\"$ here.");
+    let runs = math_runs(&equation(&deck));
+    assert_eq!(
+        runs,
+        [
+            ("=\u{2005}".to_string(), true),
+            ("18".into(), false),
+            (" g".into(), true),
+            ("\u{205F}×\u{205F}".into(), true),
+            ("16".into(), false),
+            ("=".into(), false),
+            ("288".into(), false),
+            (" g".into(), true),
+        ]
+    );
+    // Readers without Office Math read the spaces too.
+    let slide = deck.slide(1);
+    assert!(texts(&slide).contains("= 18 g × 16 = 288 g"), "{slide}");
+
+    // Between words, and a relation after another or in a row's alignment
+    // point: spaced as typst spaces it.
+    let math = equation(&self::deck(
+        "$ \"posterior odds\" = \"likelihood ratio\" times \"prior odds\" $",
+    ));
+    let runs = math_runs(&math);
+    assert_eq!(runs[1], ("\u{2005}=\u{2005}".to_string(), true), "{math}");
+    assert_eq!(runs[3], ("\u{205F}×\u{205F}".to_string(), true), "{math}");
+    let math = equation(&self::deck("$ a &= b \\ &= c + \"d\" $"));
+    let runs = math_runs(&math);
+    let equals: Vec<_> = runs.iter().filter(|(t, _)| t.contains('=')).collect();
+    assert_eq!(equals, [&("=".to_string(), false), &("=".to_string(), false)], "{math}");
+    assert!(runs.contains(&("\u{205F}+\u{205F}".to_string(), true)), "{math}");
+
+    // Before a sign, a large operator or `±`, typst spaces the operator
+    // on its right too. A sign after an operator set as normal text is
+    // normal text, without spaces.
+    for (body, op, sign) in [
+        ("$\"profit\" = -3$", "\u{2005}=\u{2005}", "−"),
+        ("$18 \"g\" = -x$", "\u{2005}=\u{2005}", "−"),
+        ("$\"a\" times -\"b\"$", "\u{205F}×\u{205F}", "−"),
+        ("$\"a\" = plus.minus 1$", "\u{2005}=\u{2005}", "±"),
+        ("$= -3$", "=\u{2005}", "−"),
+    ] {
+        let math = equation(&self::deck(body));
+        let runs = math_runs(&math);
+        let at = runs.iter().position(|(t, _)| t == op);
+        let at = at.unwrap_or_else(|| panic!("{body}: {runs:?}"));
+        assert_eq!(runs[at + 1], (sign.to_string(), true), "{body}: {runs:?}");
+    }
+    let deck = self::deck("$\"profit\" = -3$");
+    let slide = deck.slide(1);
+    assert!(texts(&slide).contains("profit = −3"), "{slide}");
+    let runs = math_runs(&equation(&self::deck("$\"a\" = sum x$")));
+    assert!(runs.contains(&("\u{2005}=\u{2005}".to_string(), true)), "{runs:?}");
+    let math = equation(&self::deck("$ \"net\" &= -\"cost\" + \"gain\" $"));
+    let runs = math_runs(&math);
+    assert!(runs.contains(&("\u{2005}=\u{2005}".to_string(), true)), "{math}");
+    assert!(runs.contains(&("\u{205F}+\u{205F}".to_string(), true)), "{math}");
+    // Not beside punctuation, nor between relations or before a closing
+    // delimiter.
+    let runs = math_runs(&equation(&self::deck("$\"a\" =, b$")));
+    assert!(runs.contains(&("\u{2005}=".to_string(), true)), "{runs:?}");
+    let runs = math_runs(&equation(&self::deck("$\"a\" = < b$")));
+    assert!(runs.contains(&("\u{2005}=".to_string(), true)), "{runs:?}");
+    let runs = math_runs(&equation(&self::deck("$(\"a\" +)$")));
+    assert!(runs.contains(&("\u{205F}+".to_string(), true)), "{runs:?}");
+
+    // Between operands, and a sign: `PowerPoint` spaces them as typst
+    // does, so they stay math.
+    for body in ["$3 times 4 = 12$", "$-x + y$", "$a <= b$", "$f(x) = -1$"] {
+        let math = equation(&self::deck(body));
+        assert!(!math.contains("<m:nor/>"), "{body}: {math}");
+    }
+}
+
+#[test]
+fn operators_beside_text_in_fractions_roots_and_matrices_keep_typst_s_spaces() {
+    // In a display fraction's parts, a root and a display matrix's cells,
+    // typst sets text at text size or larger and spaces an operator beside
+    // quoted text: so does the deck.
+    let spaced = "\u{205F}×\u{205F}";
+    for body in [
+        "$ (\"a\" times \"b\") / 2 $",
+        "$ 1 / (\"a\" times \"b\") $",
+        "$ sqrt(\"a\" times \"b\") $",
+        "See $sqrt(\"a\" times \"b\")$ here.",
+        "$ root(3, \"a\" times \"b\") $",
+        "$ mat(\"a\" times \"b\", 1; 2, 3) $",
+        "See $(\"a\" times \"b\") slash 2$ here.",
+    ] {
+        let math = equation(&deck(body));
+        let runs = math_runs(&math);
+        assert!(runs.contains(&(spaced.to_string(), true)), "{body}: {runs:?}");
+    }
+    // In a fraction's parts or a matrix's cells in a line, a script, or a
+    // fraction in a display fraction's parts, typst sets text at script
+    // size and doesn't space it: nor does the deck.
+    for body in [
+        "See $(\"a\" times \"b\")/2$ here.",
+        "See $mat(\"a\" times \"b\", 1)$ here.",
+        "$ x^(\"a\" times \"b\") $",
+        "$ ((\"a\" times \"b\") / 2) / 3 $",
+        "$ root(\"a\" times \"b\", 2) $",
+    ] {
+        let math = equation(&deck(body));
+        let runs = math_runs(&math);
+        assert!(!runs.iter().any(|(t, _)| t.contains('\u{205F}')), "{body}: {runs:?}");
+        assert!(runs.contains(&("×".to_string(), false)), "{body}: {runs:?}");
     }
 }

@@ -4,7 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::model::styles::{
-    EmbeddedMedia, Fill, ImageFit, Paragraph, PlaceholderContent, ShapeKind,
+    EmbeddedMedia, Fill, Hyperlink, ImageFit, Paragraph, PlaceholderContent, ShapeKind,
     ShapeTextStyle, Stroke, TableCell, TextStyle, VAlign,
 };
 use crate::model::validation::{
@@ -824,6 +824,10 @@ pub enum DeckItem {
         /// Image bytes carried inline; `None` defers to the asset store.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         embedded: Option<EmbeddedMedia>,
+        /// What the picture shows, for a reader that can't see it
+        /// (`p:cNvPr/@descr`); `None` for no description.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
         /// Clockwise turn in degrees about the centre of `bounds`
         /// (`a:xfrm/@rot`); 0 is upright.
         #[serde(default, skip_serializing_if = "is_upright")]
@@ -855,6 +859,10 @@ pub enum DeckItem {
         /// Anchor and alignment of the shape text; `None` anchors it in the middle.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text_style: Option<ShapeTextStyle>,
+        /// Where clicking the shape goes (`p:cNvPr/a:hlinkClick`); `None`
+        /// for nowhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Hyperlink>,
         /// Clockwise turn in degrees about the centre of `bounds`
         /// (`a:xfrm/@rot`); 0 is upright.
         #[serde(default, skip_serializing_if = "is_upright")]

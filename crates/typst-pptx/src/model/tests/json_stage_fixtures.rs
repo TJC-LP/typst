@@ -171,6 +171,7 @@ fn stage_contracts_roundtrip_through_json_fixtures() {
                     ),
                     fit: crate::model::ImageFit::Stretch,
                     embedded: None,
+                    alt: None,
                     rotation_deg: 0.0,
                 },
                 DeckItem::Table {

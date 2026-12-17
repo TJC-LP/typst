@@ -392,6 +392,9 @@ const fn is_phantom_run(run: &TextRun) -> bool {
     !run.is_line_break && run.text.is_empty()
 }
 
+/// The size of a gap cell's paragraph mark: the smallest OOXML allows.
+const GAP_FONT_PT: f64 = 1.0;
+
 /// Largest font among runs that actually render content in `row` (0 when
 /// the row has none).
 fn row_content_font_pt(row: &[TableCell]) -> f64 {
@@ -424,6 +427,9 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     if row_font > 0.0 {
         return Some(row_font);
     }
+    if gap_row(row) {
+        return Some(GAP_FONT_PT);
+    }
     let table_font = tbl
         .grid
         .iter()
@@ -432,10 +438,21 @@ fn row_phantom_font_pt(tbl: &Table, row: &[TableCell]) -> Option<f64> {
     (table_font > 0.0).then_some(table_font)
 }
 
+/// Whether a row is a gap typst left between rows: its cells are gaps, or
+/// parts of cells spanning it. It is as thin as its marks let it be, so
+/// every mark in it, a spanning cell's included, is [`GAP_FONT_PT`].
+fn gap_row(row: &[TableCell]) -> bool {
+    row.iter().any(|cell| cell.gap)
+        && row.iter().all(|cell| cell.gap || cell.h_merge || cell.v_merge)
+}
+
 /// Font-height budget for this row. A vertically merged cell's line box
 /// belongs to the whole span, so distribute its budget across the covered
 /// rows. Continuations must not each gain an ordinary empty row's font floor.
 fn row_max_font_pt(tbl: &Table, row_idx: usize, row: &[TableCell]) -> f64 {
+    if gap_row(row) {
+        return GAP_FONT_PT;
+    }
     let fallback =
         row_phantom_font_pt(tbl, row).unwrap_or_else(|| row_declared_font_pt(row));
     row.iter()
@@ -611,7 +628,8 @@ pub fn lower_table(
             row_phantom_font_pt(tbl, row).map(|_| row_max_font_pt(tbl, row_idx, row));
         let mut tr = a::tr(pt_to_emu(emitted_row_height_pt(tbl, row_idx, row)));
         for cell in row {
-            tr = tr.with_child(lower_table_cell(cell, rels, phantom_font_pt));
+            let font = if cell.gap { Some(GAP_FONT_PT) } else { phantom_font_pt };
+            tr = tr.with_child(lower_table_cell(cell, rels, font));
         }
         tr = tr.with_child(a::tr_row_id_ext(10000 + row_idx as u32));
         tbl_elem = tbl_elem.with_child(tr);
@@ -852,7 +870,8 @@ pub fn lower_table_for_placeholder_with_type(
             row_phantom_font_pt(tbl, row).map(|_| row_max_font_pt(tbl, row_idx, row));
         let mut tr = a::tr(pt_to_emu(emitted_row_height_pt(tbl, row_idx, row)));
         for cell in row {
-            tr = tr.with_child(lower_table_cell(cell, rels, phantom_font_pt));
+            let font = if cell.gap { Some(GAP_FONT_PT) } else { phantom_font_pt };
+            tr = tr.with_child(lower_table_cell(cell, rels, font));
         }
         tr = tr.with_child(a::tr_row_id_ext(10000 + row_idx as u32));
         tbl_elem = tbl_elem.with_child(tr);
@@ -1130,9 +1149,11 @@ pub fn lower_shape(
         ));
     }
 
-    let mut sp = p::sp()
-        .with_child(p::nv_sp_pr(shape_id, &name).build())
-        .with_child(sp_pr);
+    let mut nv_sp_pr = p::nv_sp_pr(shape_id, &name);
+    if let Some(link) = &shape.link {
+        nv_sp_pr = nv_sp_pr.with_click(shape_click(link, rels));
+    }
+    let mut sp = p::sp().with_child(nv_sp_pr.build()).with_child(sp_pr);
 
     // Add text body if paragraphs are present
     if let Some(ref paragraphs) = shape.paragraphs {
@@ -1348,6 +1369,24 @@ fn link_click(
         Hyperlink::Slide { slide } => {
             let r_id = rels.add(RelType::Slide, slide_target(*slide), false);
             r_pr.slide_jump_click(&r_id)
+        }
+    }
+}
+
+/// A shape's click action over its relationship (`a:hlinkClick` in its
+/// `p:cNvPr`): an external URL, or a jump to another slide of the deck.
+fn shape_click(link: &Hyperlink, rels: &mut RelationshipManager) -> Element {
+    let click = Element::empty(Some("a"), "hlinkClick");
+    match link {
+        Hyperlink::Url(url) => {
+            let r_id = rels.add(RelType::Hyperlink, url.clone(), true);
+            click.with_ns_attr("r", "id", r_id)
+        }
+        Hyperlink::Slide { slide } => {
+            let r_id = rels.add(RelType::Slide, slide_target(*slide), false);
+            click
+                .with_ns_attr("r", "id", r_id)
+                .with_attr("action", "ppaction://hlinksldjump")
         }
     }
 }
@@ -2711,6 +2750,59 @@ mod tests {
     }
 
     #[test]
+    fn a_row_of_gaps_is_as_thin_as_typst_drew_it() {
+        // Gaps take no font from the table's text: their marks are 1 pt,
+        // in a row of gaps and in a gap column beside text alike.
+        let gap = TableCell {
+            paragraphs: vec![Paragraph::default()],
+            gap: true,
+            margins: Some(crate::model::CellMargins::default()),
+            ..Default::default()
+        };
+        let mut tbl = table_with_grid(vec![
+            vec![sized_cell("A", 18.0), gap.clone(), sized_cell("B", 18.0)],
+            vec![gap.clone(), gap.clone(), gap.clone()],
+            vec![sized_cell("C", 18.0), gap.clone(), sized_cell("D", 18.0)],
+        ]);
+        tbl.col_widths_pt = vec![50.0, 6.0, 50.0];
+        tbl.row_heights_pt = vec![30.0, 6.0, 30.0];
+        let mut ids = ShapeIdAllocator::new();
+        let mut rels = RelationshipManager::new();
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        assert_eq!(xml.matches("<a:endParaRPr lang=\"en-US\" sz=\"100\"").count(), 5);
+        assert!(xml.contains("<a:tr h=\"76200\">"), "the gap row keeps 6pt:\n{xml}");
+        // The frame: two 30pt rows and the 6pt gap.
+        assert_eq!(estimate_table_frame_height(&tbl), pt_to_emu(66.0));
+
+        // A cell spanning the gap row writes its mark there at 1 pt too: a
+        // mark sized from the cell's own text would make the row taller.
+        let covered = TableCell {
+            paragraphs: vec![Paragraph::default()],
+            v_merge: true,
+            margins: Some(crate::model::CellMargins::default()),
+            ..Default::default()
+        };
+        let mut tall = sized_cell("A", 20.0);
+        tall.row_span = 3;
+        let mut tbl = table_with_grid(vec![
+            vec![tall, gap.clone(), sized_cell("B", 20.0)],
+            vec![covered.clone(), gap.clone(), gap.clone()],
+            vec![covered, gap.clone(), sized_cell("D", 20.0)],
+        ]);
+        tbl.col_widths_pt = vec![50.0, 2.0, 50.0];
+        tbl.row_heights_pt = vec![30.0, 2.0, 30.0];
+        let xml = serialize_fragment(&lower_table(&tbl, &mut ids, &mut rels, None));
+        let rows: Vec<&str> = xml.split("<a:tr ").skip(1).collect();
+        assert!(rows[1].starts_with("h=\"25400\">"), "the gap row keeps 2pt:\n{xml}");
+        assert_eq!(rows[1].matches("<a:endParaRPr").count(), 3, "{xml}");
+        assert_eq!(
+            rows[1].matches("<a:endParaRPr lang=\"en-US\" sz=\"100\"").count(),
+            3,
+            "{xml}"
+        );
+    }
+
+    #[test]
     fn lower_table_writes_a_see_through_cell_fill() {
         let tbl = Table {
             frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 100.0, h_pt: 20.0 },
@@ -2798,6 +2890,7 @@ mod tests {
             paragraphs: None,
             text_style: None,
             rotation_deg: 0.0,
+            link: None,
         };
 
         let mut ids = ShapeIdAllocator::new();
@@ -2810,6 +2903,52 @@ mod tests {
         assert!(xml.contains("<a:solidFill>"));
         assert!(xml.contains("val=\"FFFF00\"")); // Yellow fill
         assert!(xml.contains("<a:ln")); // Stroke
+    }
+
+    #[test]
+    fn lower_shape_writes_its_click_action() {
+        let lower = |link: Option<Hyperlink>| {
+            let shape = Shape {
+                frame: Frame { x_pt: 0.0, y_pt: 0.0, w_pt: 40.0, h_pt: 20.0 },
+                kind: ShapeKind::Rect,
+                stroke: None,
+                fill: Some(Fill {
+                    color: Some(Rgb { r: 255, g: 255, b: 255 }),
+                    alpha: Some(0),
+                }),
+                corner_radius_pt: None,
+                reversed: false,
+                paragraphs: None,
+                text_style: None,
+                rotation_deg: 0.0,
+                link,
+            };
+            let mut ids = ShapeIdAllocator::new();
+            let mut rels = RelationshipManager::new();
+            let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
+            (xml, serialize_fragment(&rels.to_rels_element()))
+        };
+        let (xml, rels) = lower(Some(Hyperlink::Url("https://example.com".into())));
+        assert!(
+            xml.contains(
+                r#"<p:cNvPr id="1" name="Shape 1"><a:hlinkClick r:id="rId1"/></p:cNvPr>"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            rels.contains(r#"Target="https://example.com" TargetMode="External""#),
+            "{rels}"
+        );
+        let (xml, rels) = lower(Some(Hyperlink::Slide { slide: 3 }));
+        assert!(
+            xml.contains(
+                r#"<a:hlinkClick r:id="rId1" action="ppaction://hlinksldjump"/>"#
+            ),
+            "{xml}"
+        );
+        assert!(rels.contains(r#"Target="slide3.xml""#), "{rels}");
+        let (xml, _) = lower(None);
+        assert!(!xml.contains("hlinkClick"), "{xml}");
     }
 
     #[test]
@@ -2831,6 +2970,7 @@ mod tests {
                 paragraphs: None,
                 text_style: None,
                 rotation_deg: 0.0,
+                link: None,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2876,6 +3016,7 @@ mod tests {
             paragraphs: None,
             text_style: None,
             rotation_deg: 0.0,
+            link: None,
         };
         let mut ids = ShapeIdAllocator::new();
         let mut rels = RelationshipManager::new();
@@ -2925,6 +3066,7 @@ mod tests {
                 paragraphs: None,
                 text_style: None,
                 rotation_deg: 0.0,
+                link: None,
             };
             let mut ids = ShapeIdAllocator::new();
             let mut rels = RelationshipManager::new();
@@ -2978,6 +3120,7 @@ mod tests {
                 paragraphs: None,
                 text_style: None,
                 rotation_deg: 0.0,
+                link: None,
             };
 
             let mut ids = ShapeIdAllocator::new();
@@ -3257,6 +3400,7 @@ mod tests {
             paragraphs: None,
             text_style: None,
             rotation_deg: 30.0,
+            link: None,
         };
         let xml = serialize_fragment(&lower_shape(&shape, &mut ids, &mut rels));
         assert!(
