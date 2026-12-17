@@ -148,6 +148,145 @@ fn test_compile_pptx_warnings() {
     assert!(!stderr.contains("PowerPoint"), "{stderr}");
 }
 
+/// An outline, then four pages with a heading each, the fourth page with
+/// a speaker note.
+const FIVE_PAGES: &str = "\
+#set page(width: 960pt, height: 540pt, margin: 36pt)
+#outline()
+#pagebreak()
+= Pagetwo
+#pagebreak()
+= Pagethree
+#pagebreak()
+= Pagefour
+#metadata((t: \"Note\", v: \"Fourthnote\")) <pdfpc>
+#pagebreak()
+= Pagefive
+";
+
+#[test]
+fn test_compile_pptx_pages() {
+    let project = Project::new();
+    let source = project.write("deck.typ", FIVE_PAGES);
+    let deck = project.path("deck.pptx");
+
+    // Pages 2, 4 and 5 are three slides; the note of page 4 is the deck's
+    // one note.
+    let run = typst(&["compile", "--pages", "2,4-5"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stderr.contains("--pages"), "{stderr}");
+    assert!(!stderr.contains("link left off"), "{stderr}");
+    assert!(stderr.contains("slides 1, 2 and 3:"), "{stderr}");
+    let parts = String::from_utf8_lossy(&std::fs::read(&deck).unwrap()).into_owned();
+    assert!(parts.contains("ppt/slides/slide3.xml"));
+    assert!(!parts.contains("ppt/slides/slide4.xml"));
+    assert!(parts.contains("ppt/notesSlides/notesSlide1.xml"));
+    assert!(!parts.contains("ppt/notesSlides/notesSlide2.xml"));
+
+    // The deck has the text of those pages, and not the others' (the
+    // outline's and page 3's).
+    let run = typst(&["pptx", "verify", "--pages", "2,4-5"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("across 3 page(s) / 3 slide(s)"), "{stderr}");
+    let run = typst(&["pptx", "verify"]).arg(&source).arg(&deck).output().unwrap();
+    assert_exit(&run, 2);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("found across 5 page(s) / 3 slide(s)"), "{stderr}");
+    assert!(stderr.contains("\"pagethree\" claimed \u{d7}2"), "{stderr}");
+    assert!(stderr.contains("\"contents\" claimed \u{d7}1"), "{stderr}");
+
+    // The outline's entries for pages left out are left off, with a
+    // warning.
+    let run = typst(&["compile", "--pages", "1,3"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(
+            "warning: PowerPoint export, slide 1: link left off; the text stays"
+        ),
+        "{stderr}"
+    );
+    for page in [2, 4, 5] {
+        assert!(
+            stderr.contains(&format!("links to page {page}, which isn't exported")),
+            "{stderr}"
+        );
+    }
+    assert!(!stderr.contains("links to page 3"), "{stderr}");
+
+    // Pages the document doesn't have: no deck.
+    let run = typst(&["compile", "--pages", "6-"])
+        .arg(&source)
+        .arg(project.path("none.pptx"))
+        .output()
+        .unwrap();
+    assert_exit(&run, 1);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(
+            "no page to export: --pages selects none of the document's 5 pages"
+        ),
+        "{stderr}"
+    );
+    assert!(!project.path("none.pptx").exists());
+}
+
+#[test]
+fn test_pptx_export_pages() {
+    let project = Project::new();
+    let source = project.write("deck.typ", FIVE_PAGES);
+    let deck = project.path("deck.pptx");
+
+    // The deck lost nothing of the pages it has.
+    let run = typst(&["pptx", "export", "--pages", "4-"])
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let parts = String::from_utf8_lossy(&std::fs::read(&deck).unwrap()).into_owned();
+    assert!(parts.contains("ppt/slides/slide2.xml"));
+    assert!(!parts.contains("ppt/slides/slide3.xml"));
+
+    // --verify checks those pages.
+    let report = project.path("deck.json");
+    let run = typst(&["pptx", "export", "--pages", "2,5", "--verify", "--report"])
+        .arg(&report)
+        .arg(&source)
+        .arg(&deck)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("across 2 page(s) / 2 slide(s)"), "{stderr}");
+    assert!(stderr.contains("verify: 0 error(s)"), "{stderr}");
+    let json = read_json(&report);
+    assert_eq!(json["text_runs"]["pages"], 2);
+    assert_eq!(json["text_runs"]["slides"], 2);
+
+    let run = typst(&["pptx", "export", "--pages", "0"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_exit(&run, 1);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("page numbers start at one"), "{stderr}");
+}
+
 #[test]
 fn test_pptx_export_and_report() {
     let project = Project::new();
@@ -240,6 +379,30 @@ fn test_pptx_text_over_table_exits_two() {
     );
     // The deck is still written.
     assert!(project.path("deck.pptx").exists());
+}
+
+#[test]
+fn test_pptx_turned_label_beside_table_verifies() {
+    // A label turned up the side of a table: turned in the deck, beside
+    // the table, not over it.
+    let project = Project::new();
+    let deck = project.write(
+        "deck.typ",
+        "#set page(width: 960pt, height: 540pt, margin: 40pt)\n\
+         #set text(size: 16pt)\n\
+         #grid(columns: 2, gutter: 6pt, align: horizon,\n\
+         rotate(-90deg, reflow: true)[Region totals for the year],\n\
+         table(columns: (120pt, 120pt), [North], [120], [South], [180],\n\
+         [East], [90], [West], [70], [Mid], [10], [Sum], [470]))\n",
+    );
+    let run = typst(&["pptx", "export"])
+        .arg(&deck)
+        .arg("--verify")
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stderr.contains("ERROR [occlusion]"), "{stderr}");
 }
 
 #[test]

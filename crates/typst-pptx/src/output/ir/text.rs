@@ -24,6 +24,8 @@ pub struct TextStyle {
     pub underline: bool,
     pub strikethrough: bool,
     pub color: Option<Rgb>,
+    /// How opaque `color` is, from 0 to 255; `None` is opaque.
+    pub alpha: Option<u8>,
     pub baseline: Option<BaselineShift>,
     /// Letter spacing in pt (`a:rPr/@spc`); `None` keeps the font's.
     pub spacing_pt: Option<Pt>,
@@ -76,6 +78,8 @@ pub struct TextRun {
 pub struct TableCell {
     pub paragraphs: Vec<Paragraph>,
     pub fill: Option<Rgb>,
+    /// How opaque `fill` is, from 0 to 255; `None` is opaque.
+    pub fill_alpha: Option<u8>,
     pub v_align: Option<VAlign>,
     pub borders: Option<CellBorders>,
     /// Columns this cell spans (`gridSpan`). 1 = no span (0 treated identically).
@@ -88,6 +92,9 @@ pub struct TableCell {
     pub v_merge: bool,
     /// Text insets; `None` keeps OOXML's defaults.
     pub margins: Option<crate::model::CellMargins>,
+    /// A place in a gap between columns or rows: its empty paragraph is
+    /// as small as `PowerPoint` allows.
+    pub gap: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -104,6 +111,7 @@ impl Default for TextStyle {
             underline: false,
             strikethrough: false,
             color: None,
+            alpha: None,
             baseline: None,
             spacing_pt: None,
         }
@@ -128,6 +136,7 @@ impl From<&crate::model::TextStyle> for TextStyle {
             underline: style.underline,
             strikethrough: style.strikethrough,
             color: style.color,
+            alpha: style.alpha,
             baseline: style.baseline,
             spacing_pt: style.spacing_pt,
         }

@@ -103,6 +103,7 @@ pub fn nv_sp_pr(id: u32, name: &str) -> NvSpPrBuilder {
 pub struct NvSpPrBuilder {
     id: u32,
     name: String,
+    c_nv_pr_children: Vec<Element>,
     c_nv_sp_pr_children: Vec<Element>,
     nv_pr_children: Vec<Element>,
 }
@@ -112,9 +113,18 @@ impl NvSpPrBuilder {
         Self {
             id,
             name: name.to_string(),
+            c_nv_pr_children: Vec::new(),
             c_nv_sp_pr_children: Vec::new(),
             nv_pr_children: Vec::new(),
         }
+    }
+
+    /// Add a click action (`a:hlinkClick`) to cNvPr: where clicking the
+    /// shape goes.
+    #[must_use]
+    pub fn with_click(mut self, click: Element) -> Self {
+        self.c_nv_pr_children.push(click);
+        self
     }
 
     /// Add shape locks to cNvSpPr.
@@ -164,9 +174,12 @@ impl NvSpPrBuilder {
     #[must_use]
     pub fn build(self) -> Element {
         // cNvPr
-        let c_nv_pr = Element::empty(Some(P), "cNvPr")
+        let mut c_nv_pr = Element::empty(Some(P), "cNvPr")
             .with_attr("id", self.id.to_string())
             .with_attr("name", &self.name);
+        for child in self.c_nv_pr_children {
+            c_nv_pr = c_nv_pr.with_child(child);
+        }
 
         // cNvSpPr with optional children
         let mut c_nv_sp_pr = Element::new(Some(P), "cNvSpPr");

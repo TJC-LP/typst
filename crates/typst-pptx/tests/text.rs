@@ -200,6 +200,192 @@ fn links_inside_the_document_jump_to_slides() {
     assert!(!deck.slide(2).contains("<a:hlinkClick"), "{}", deck.slide(2));
 }
 
+/// An outline's entries and references jump to the slide their target is
+/// on; a reference to a figure on its own slide doesn't jump.
+#[test]
+fn outline_entries_and_references_jump_to_slides() {
+    const SLIDE_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+    const JUMP: &str = r#"action="ppaction://hlinksldjump""#;
+    let deck = deck_fixture("flow/outline_links.typ");
+    assert!(
+        deck.report
+            .issues
+            .iter()
+            .all(|i| i.kind != typst_pptx::IssueKind::Link),
+        "{:?}",
+        deck.report.issues
+    );
+
+    for (n, links) in [
+        (
+            1,
+            &[
+                ("Background", "slide2.xml"),
+                ("Results", "slide3.xml"),
+                ("Next steps", "slide4.xml"),
+            ][..],
+        ),
+        (2, &[("Section\u{a0}2", "slide3.xml"), ("Figure\u{a0}1", "slide3.xml")][..]),
+        (3, &[("Section\u{a0}1", "slide2.xml")][..]),
+        (4, &[("Section\u{a0}2", "slide3.xml")][..]),
+    ] {
+        let slide = deck.slide(n);
+        let rels = deck.slide_rels(n);
+        assert!(!rels.contains("TargetMode"), "slide {n}: {rels}");
+        for (text, target) in links {
+            let (id, kind) = rel_to(&rels, target);
+            assert_eq!(kind, SLIDE_REL, "{rels}");
+            let runs: Vec<String> = elements(&slide, "a:r")
+                .into_iter()
+                .filter(|r| texts(r).contains(text))
+                .collect();
+            assert!(!runs.is_empty(), "slide {n}, {text:?}: {slide}");
+            for run in runs {
+                assert!(
+                    run.contains(&format!(r#"<a:hlinkClick r:id="{id}" {JUMP}>"#)),
+                    "slide {n}, {text:?}: {run}"
+                );
+            }
+        }
+    }
+    // The figure's own slide: its reference keeps its text without a jump,
+    // and the slide has no relationship to itself.
+    let slide = deck.slide(3);
+    let figure: Vec<String> = elements(&slide, "a:r")
+        .into_iter()
+        .filter(|r| texts(r).contains("Figure\u{a0}1") && !texts(r).contains(':'))
+        .collect();
+    assert_eq!(figure.len(), 1, "{slide}");
+    assert!(!figure[0].contains("<a:hlinkClick"), "{}", figure[0]);
+    assert!(!deck.slide_rels(3).contains(r#"Target="slide3.xml""#));
+    // The heading's equation is math in the agenda too, without the jump.
+    let agenda = deck.slide(1);
+    let math = elements(&agenda, "m:oMath");
+    assert_eq!(math.len(), 1, "{agenda}");
+    assert!(!math[0].contains("<a:hlinkClick"), "{}", math[0]);
+    assert!(
+        deck.report
+            .issues
+            .iter()
+            .all(|i| i.kind != typst_pptx::IssueKind::Math),
+        "{:?}",
+        deck.report.issues
+    );
+}
+
+/// Some of the pages exported: they are the slides, in order, each with
+/// its page's notes; the links to them jump to their slides, and the
+/// links to pages left out keep their text without a jump.
+#[test]
+fn links_to_pages_left_out_keep_their_text() {
+    const SLIDE_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+    const JUMP: &str = r#"action="ppaction://hlinksldjump""#;
+    let page = |n: usize| std::num::NonZeroUsize::new(n);
+    let options = typst_pptx::PptxOptions {
+        pages: Some(typst::layout::PageRanges::new(vec![
+            page(1)..=page(1),
+            page(3)..=page(3),
+            page(5)..=None,
+        ])),
+        ..support::options()
+    };
+    let document = support::compile_fixture("flow/pages.typ");
+    let deck = support::Deck::new(typst_pptx::pptx(&document, &options).unwrap());
+    support::package::assert_valid(&deck.bytes, "flow/pages.typ, pages 1, 3, 5-");
+    assert_eq!(deck.slide_count(), 4);
+    for (n, badge, note) in [
+        (1, "Page 1", "Five sections"),
+        (2, "Page 3", "Market:"),
+        (3, "Page 5", "Risks:"),
+        (4, "Page 6", "Next steps:"),
+    ] {
+        assert!(texts(&deck.slide(n)).contains(badge), "slide {n}: {}", deck.slide(n));
+        let rels = deck.slide_rels(n);
+        let at = rels.find("../notesSlides/").unwrap_or_else(|| panic!("{rels}"));
+        let name = rels[at + 3..].split('"').next().unwrap();
+        let notes = texts(&deck.xml(&format!("ppt/{name}")));
+        assert!(notes.contains(note), "slide {n}: {notes}");
+    }
+
+    for (n, jumps, kept) in [
+        (
+            1,
+            &[
+                ("Market", "slide2.xml"),
+                ("Risks", "slide3.xml"),
+                ("Next steps", "slide4.xml"),
+            ][..],
+            &["Background", "Results"][..],
+        ),
+        (2, &[("Section\u{a0}4", "slide3.xml")][..], &["Section\u{a0}1"][..]),
+        (3, &[("Section\u{a0}2", "slide2.xml")][..], &[][..]),
+        (4, &[("Section\u{a0}2", "slide2.xml")][..], &["Section\u{a0}3"][..]),
+    ] {
+        let slide = deck.slide(n);
+        let rels = deck.slide_rels(n);
+        // The slide's only jumps are these.
+        let mut targets: Vec<&str> = rels
+            .split("<Relationship")
+            .filter(|r| r.contains(&format!(r#"Type="{SLIDE_REL}""#)))
+            .filter_map(|r| r.split(r#" Target=""#).nth(1)?.split('"').next())
+            .collect();
+        targets.sort();
+        let mut expected: Vec<&str> = jumps.iter().map(|(_, target)| *target).collect();
+        expected.sort();
+        expected.dedup();
+        assert_eq!(targets, expected, "slide {n}: {rels}");
+        for (text, target) in jumps {
+            let (id, kind) = rel_to(&rels, target);
+            assert_eq!(kind, SLIDE_REL, "{rels}");
+            for run in runs_with(&slide, text) {
+                assert!(
+                    run.contains(&format!(r#"<a:hlinkClick r:id="{id}" {JUMP}>"#)),
+                    "slide {n}, {text:?}: {run}"
+                );
+            }
+        }
+        for text in kept {
+            for run in runs_with(&slide, text) {
+                assert!(!run.contains("<a:hlinkClick"), "slide {n}, {text:?}: {run}");
+            }
+        }
+    }
+
+    // Each link left off is reported on the slide it is on.
+    let left_off: Vec<_> = deck
+        .report
+        .issues
+        .iter()
+        .filter(|i| i.kind == typst_pptx::IssueKind::Link)
+        .map(|i| (i.slide, i.message.clone()))
+        .collect();
+    assert!(
+        left_off
+            .iter()
+            .all(|(s, m)| [1, 2, 4].contains(s) && m.contains("isn't exported")),
+        "{left_off:?}"
+    );
+    for (slide, page) in [(1, 2), (1, 4), (2, 2), (4, 4)] {
+        assert!(
+            left_off.iter().any(|(s, m)| *s == slide
+                && m.contains(&format!("links to page {page}, which isn't exported"))),
+            "slide {slide}, page {page}: {left_off:?}"
+        );
+    }
+}
+
+/// The runs (`a:r`) whose text has `text` in it.
+fn runs_with(xml: &str, text: &str) -> Vec<String> {
+    let runs: Vec<String> = elements(xml, "a:r")
+        .into_iter()
+        .filter(|r| texts(r).contains(text))
+        .collect();
+    assert!(!runs.is_empty(), "no run with {text:?} in {xml}");
+    runs
+}
+
 /// A long paragraph stays one paragraph in a box as wide as typst set it,
 /// which `PowerPoint` wraps; every text box has a positive size.
 #[test]
