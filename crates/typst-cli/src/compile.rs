@@ -180,13 +180,6 @@ impl CompileConfig {
             }
         }
 
-        if output_format == OutputFormat::Pptx && pages.is_some() {
-            warnings.push(
-                "`--pages` is ignored when exporting to PPTX, all pages are exported"
-                    .into(),
-            );
-        }
-
         let pdf_standards = PdfStandards::new(
             &args.pdf_standard.iter().copied().map(Into::into).collect::<Vec<_>>(),
         )?;

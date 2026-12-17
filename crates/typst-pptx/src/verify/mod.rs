@@ -70,6 +70,7 @@ mod tests;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use typst::layout::PageRanges;
 use typst_layout::PagedDocument;
 
 pub use self::assets::AssetsSection;
@@ -259,16 +260,19 @@ impl VerifyReport {
 ///
 /// The caller compiles the document the way it was exported (same world:
 /// root, fonts, packages, inputs); tests use this directly to verify
-/// doctored packages without touching the filesystem.
+/// doctored packages without touching the filesystem. `pages` are the
+/// pages the deck was exported with ([`crate::PptxOptions::pages`]): only
+/// their text is claimed.
 ///
 /// # Errors
 /// Returns an error if the PPTX bytes are not a readable zip archive.
 pub fn verify_pptx_bytes(
     document: &PagedDocument,
     pptx_bytes: &[u8],
+    pages: Option<&PageRanges>,
 ) -> Result<VerifyReport> {
     let package = package::PptxPackage::from_bytes(pptx_bytes)?;
-    let inventory = text_recon::compiled_text_inventory(document);
+    let inventory = text_recon::compiled_text_inventory(document, pages);
     let text_runs = text_recon::reconcile(&inventory, &package);
     let assets = assets::check_assets(&package);
     let slide_checks = slide_checks::check_slides(&package);
@@ -292,13 +296,17 @@ pub fn verify_pptx_bytes(
 /// what was actually lost. Source tokens are never used — only compiled
 /// frame nodes count.
 ///
+/// `pages` are the pages the deck was exported with, as for
+/// [`verify_pptx_bytes`].
+///
 /// # Errors
 /// Returns an error if the PPTX bytes are not a readable zip archive.
 pub fn text_accounting(
     document: &PagedDocument,
     pptx_bytes: &[u8],
+    pages: Option<&PageRanges>,
 ) -> Result<TextRunsSection> {
     let package = package::PptxPackage::from_bytes(pptx_bytes)?;
-    let inventory = text_recon::compiled_text_inventory(document);
+    let inventory = text_recon::compiled_text_inventory(document, pages);
     Ok(text_recon::reconcile(&inventory, &package))
 }

@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use typst::layout::{Frame, FrameItem};
+use typst::layout::{Frame, FrameItem, PageRanges};
 use typst::text::FontFlags;
 use typst_layout::PagedDocument;
 
@@ -49,7 +49,8 @@ pub struct MissingToken {
 /// Report section for the text-run reconciliation.
 #[derive(Debug, Clone, Serialize)]
 pub struct TextRunsSection {
-    /// Compiled page count (should equal the slide count).
+    /// Compiled pages checked: every page, or the ones exported (should
+    /// equal the slide count).
     pub pages: usize,
     /// Exported slide part count.
     pub slides: usize,
@@ -64,7 +65,7 @@ pub struct TextRunsSection {
 /// Token claim ledger built from compiled frames.
 #[derive(Debug, Default)]
 pub struct TextInventory {
-    /// Compiled page count.
+    /// Compiled pages read.
     pub pages: usize,
     /// token → (claimed occurrences, first claiming page).
     pub claims: BTreeMap<String, TokenClaim>,
@@ -79,15 +80,20 @@ pub struct TokenClaim {
     pub first_page: usize,
 }
 
-/// Collect the text-bearing frame nodes of every compiled page into a
+/// Collect the text-bearing frame nodes of every compiled page, or of the
+/// pages `pages` selects (the ones a deck exported with them has), into a
 /// normalized token ledger.
 #[must_use]
-pub fn compiled_text_inventory(document: &PagedDocument) -> TextInventory {
-    let mut inventory = TextInventory {
-        pages: document.pages().len(),
-        claims: BTreeMap::new(),
-    };
+pub fn compiled_text_inventory(
+    document: &PagedDocument,
+    pages: Option<&PageRanges>,
+) -> TextInventory {
+    let mut inventory = TextInventory { pages: 0, claims: BTreeMap::new() };
     for (page_idx, page) in document.pages().iter().enumerate() {
+        if pages.is_some_and(|ranges| !ranges.includes_page_index(page_idx)) {
+            continue;
+        }
+        inventory.pages += 1;
         let mut texts: Vec<String> = Vec::new();
         collect_frame_text(&page.frame, &mut texts);
         for text in texts {
