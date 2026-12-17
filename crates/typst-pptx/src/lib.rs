@@ -90,6 +90,11 @@
 //! on one page joined by a blank line. A slide whose table continues on
 //! more slides has its notes on the first.
 //!
+//! [`PptxOptions::pages`] exports some of the pages, as `typst compile
+//! --pages` does for a PDF: each page it selects becomes its slides, in the
+//! document's order, with its notes. A link to a page left out keeps its
+//! text without the link, and the report says so.
+//!
 //! A deck template package can stamp its version on the document, a string
 //! `metadata` labelled `pptx:package-version`. When it isn't the version
 //! this exporter reads its labels as ([`PACKAGE_VERSION`]), the report says
@@ -150,6 +155,7 @@ use typst::diag::{At, SourceResult, StrResult, Warned};
 use typst::ecow::{EcoVec, eco_format};
 use typst::foundations::{Bytes, Label, Selector, Value};
 use typst::introspection::{Introspector, MetadataElem};
+use typst::layout::PageRanges;
 use typst::syntax::Span;
 use typst::utils::PicoStr;
 use typst_layout::PagedDocument;
@@ -172,11 +178,21 @@ pub struct PptxOptions {
     /// Pixels per pt for what is drawn as a picture (curves, gradients, SVG
     /// images). The default is 192 dpi.
     pub pixel_per_pt: f64,
+    /// The pages to export, as `typst compile --pages` selects them for a
+    /// PDF; `None` exports every page. Each selected page becomes its
+    /// slides, in the document's order. A link to a page left out goes
+    /// nowhere, so it is left off, as a link to a page the document doesn't
+    /// have is; speaker notes go with their page.
+    pub pages: Option<PageRanges>,
 }
 
 impl Default for PptxOptions {
     fn default() -> Self {
-        Self { timestamp: None, pixel_per_pt: 192.0 / 72.0 }
+        Self {
+            timestamp: None,
+            pixel_per_pt: 192.0 / 72.0,
+            pages: None,
+        }
     }
 }
 
@@ -188,13 +204,20 @@ pub struct Pptx {
     pub report: Report,
 }
 
-/// The writer failed.
+/// The writer failed, or the pages to export select no page.
 #[derive(Clone, Debug)]
 pub struct Error(String);
 
+impl Error {
+    /// Writing the deck failed for this reason.
+    fn failed(reason: impl fmt::Display) -> Self {
+        Self(format!("writing the deck failed: {reason}"))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "writing the deck failed: {}", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -244,8 +267,20 @@ fn build(
     options: &PptxOptions,
 ) -> Result<(DeckModel, Report, Option<TemplateArtifacts>), Error> {
     let (artifacts, leave_art, why) = template_artifacts(document)?;
-    let mut pages =
-        walk::read(document, options.pixel_per_pt, artifacts.is_some(), leave_art);
+    let mut pages = walk::read(
+        document,
+        options.pixel_per_pt,
+        artifacts.is_some(),
+        leave_art,
+        options.pages.as_ref(),
+    );
+    if pages.is_empty() {
+        let count = document.pages().len();
+        return Err(Error(format!(
+            "no page to export: --pages selects none of the document's {count} page{}",
+            if count == 1 { "" } else { "s" }
+        )));
+    }
     let mut notes = notes::read(document);
     for page in &mut pages {
         page.notes = notes.remove(&page.number);
@@ -333,7 +368,7 @@ fn template_dict(document: &PagedDocument) -> Option<typst::foundations::Dict> {
 
 fn read_template(bytes: &[u8]) -> Result<TemplateArtifacts, Error> {
     TemplateArtifacts::from_bytes(bytes)
-        .map_err(|e| Error(format!("reading the template: {e:#}")))
+        .map_err(|e| Error::failed(format_args!("reading the template: {e:#}")))
 }
 
 /// Exports a laid-out document to a `.pptx` file, for a caller that reports
@@ -363,7 +398,7 @@ pub fn export(
 pub fn write(model: &DeckModel, options: &PptxOptions) -> Result<Vec<u8>, Error> {
     let mut out = Cursor::new(Vec::new());
     export_deck_model(model, &export_options(options), &mut out)
-        .map_err(|e| Error(format!("{e:#}")))?;
+        .map_err(|e| Error::failed(format_args!("{e:#}")))?;
     Ok(out.into_inner())
 }
 
@@ -401,10 +436,10 @@ fn write_on_artifacts(
         }
     }
     let package = PreparedPptxExport::from_parts(model, artifacts.into())
-        .map_err(|e| Error(format!("{e:#}")))?;
+        .map_err(|e| Error::failed(format_args!("{e:#}")))?;
     let mut out = Cursor::new(Vec::new());
     export_prepared_deck_model(&package, &export_options(options), &mut out)
-        .map_err(|e| Error(format!("{e:#}")))?;
+        .map_err(|e| Error::failed(format_args!("{e:#}")))?;
     Ok(out.into_inner())
 }
 
@@ -449,6 +484,7 @@ mod tests {
     use typst::{Library, LibraryExt, World};
 
     use super::*;
+    use crate::model::{DeckItem, Hyperlink, Paragraph, PlaceholderContent, TextRun};
     use crate::output::pptx::templates::{DEFAULT_MASTER_TEXT_STYLES, theme_xml};
 
     const NS: &str = concat!(
@@ -1488,19 +1524,41 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_a_shape_in_a_cell_stays_as_drawn() {
+    fn a_table_with_a_shape_in_a_cell_keeps_it_over_the_table() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\
-             #table(columns: 2, [A], rect(width: 10pt, height: 10pt, fill: red))\n",
+             #table(columns: 2, [A], rect(width: 10pt, height: 10pt, fill: rgb(\"#ff0000\")), \
+             image(\"pic.png\", width: 20pt), [B])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        assert_eq!(texts(table), "AB");
+        // The shape and the picture go after the table, over it.
+        let at = slide.find("<a:tbl>").unwrap();
+        let shape = slide.find(r#"<a:srgbClr val="FF0000"/>"#).unwrap();
+        let picture = slide.find("<p:pic>").unwrap();
+        assert!(at < shape && at < picture, "{slide}");
+    }
+
+    #[test]
+    fn a_table_with_a_shape_beside_a_cells_text_stays_as_drawn() {
+        // Text on the shape's line would go under it in the table's cell.
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: 2, [A], [B #box(rect(width: 10pt, height: 10pt, fill: red))])\n",
         );
         let pptx = pptx(&document, &PptxOptions::default()).unwrap();
         assert_eq!(pptx.report.slides[0].tables, 0);
         let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
         assert!(tables(&slide).is_empty() && slide.contains("<a:t>A</a:t>"), "{slide}");
-        assert!(
-            pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table
-                && i.message.contains("a cell holds a shape"))
-        );
+        assert!(pptx.report.issues.iter().any(|i| {
+            i.kind == IssueKind::Table
+                && i.message
+                    .contains("a cell holds a shape or a picture beside its text")
+        }));
     }
 
     #[test]
@@ -1531,33 +1589,294 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_gutters_stays_as_drawn() {
-        // A `PowerPoint` table has no gaps between its cells.
-        for gutter in ["column-gutter: 10pt", "row-gutter: 4pt", "gutter: 1em"] {
+    fn a_table_with_gutters_is_a_table_with_gap_tracks() {
+        // Each gap is a column or row of its own, as wide or tall as typst
+        // left it, with no fill and no lines.
+        for (gutter, columns, rows) in [
+            ("column-gutter: 10pt", vec![50.0, 10.0, 50.0], 2),
+            ("row-gutter: 4pt", vec![50.0, 50.0], 3),
+            ("gutter: 1em", vec![50.0, 11.0, 50.0], 3),
+        ] {
             let document = compile(&format!(
                 "#set page(width: 400pt, height: 300pt)\n\
-                 #table(columns: (50pt, 50pt), {gutter}, fill: red, [A], [B], [C], [D])\n"
+                 #table(columns: (50pt, 50pt), {gutter}, fill: rgb(\"#ff0000\"), [A], [B], [C], [D])\n"
             ));
             let pptx = pptx(&document, &PptxOptions::default()).unwrap();
-            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert_eq!(pptx.report.slides[0].tables, 1, "{gutter}");
+            assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
             let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
-            assert!(tables(&slide).is_empty() && slide.contains("<a:t>D</a:t>"));
-            assert!(
-                pptx.report
-                    .issues
-                    .iter()
-                    .any(|i| i.kind == IssueKind::Table
-                        && i.message.contains("has gutters"))
+            assert!(!slide.contains("<p:sp>"), "{slide}");
+            let table = &tables(&slide)[0];
+            assert_eq!(texts(table), "ABCD", "{gutter}");
+            let widths = tracks(table, "gridCol", "w");
+            assert_eq!(widths.len(), columns.len(), "{gutter}: {widths:?}");
+            for (w, c) in widths.iter().zip(&columns) {
+                assert!((w - c).abs() < 0.01, "{gutter}: {widths:?}");
+            }
+            let heights = tracks(table, "tr", "h");
+            assert_eq!(heights.len(), rows, "{gutter}: {heights:?}");
+            if rows == 3 {
+                let gap = if gutter.contains("1em") { 11.0 } else { 4.0 };
+                assert!((heights[1] - gap).abs() < 0.01, "{gutter}: {heights:?}");
+            }
+            // The cells' fills, none in the gaps; a gap's mark is 1 pt, so
+            // a row of gaps is as thin as typst drew it.
+            assert_eq!(table.matches(r#"<a:srgbClr val="FF0000"/>"#).count(), 4);
+            let gaps = columns.len() * rows - 4;
+            assert_eq!(
+                table.matches(r#"<a:endParaRPr lang="en-US" sz="100""#).count(),
+                gaps
+            );
+            assert_eq!(
+                table
+                    .matches(r#"<a:tcPr marL="0" marR="0" marT="0" marB="0">"#)
+                    .count(),
+                gaps,
+                "{table}"
             );
         }
-        // No gap: a table.
+        // No gap: no gap tracks.
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n#table(columns: 2, gutter: 0pt, [A], [B])\n",
         );
-        assert_eq!(
-            pptx(&document, &PptxOptions::default()).unwrap().report.slides[0].tables,
-            1
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(tracks(&tables(&slide)[0], "gridCol", "w").len(), 2);
+    }
+
+    #[test]
+    fn a_gap_takes_its_size_from_the_gutter_when_nothing_shows_it() {
+        // No fill and no strokes: the gutter set on the table says how wide
+        // the gap is, and the right-aligned text stays in its own column.
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: (60pt, 60pt), stroke: none, column-gutter: 2em, \
+             row-gutter: (3pt, 6pt), align: right, [A], [B], [C], [D], [E], [F])\n",
         );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        let widths = tracks(table, "gridCol", "w");
+        assert_eq!(widths.len(), 3, "{widths:?}");
+        assert!((widths[1] - 22.0).abs() < 0.01, "{widths:?}");
+        let heights = tracks(table, "tr", "h");
+        assert_eq!(heights.len(), 5, "{heights:?}");
+        assert!((heights[1] - 3.0).abs() < 0.01 && (heights[3] - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_gutter_whose_size_cant_be_read_keeps_the_table_as_drawn() {
+        // A fraction or a ratio, with nothing drawn along it: a cell would
+        // take in the gap, and its right-aligned text would move by it.
+        for gutter in ["1fr", "5%"] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 300pt)\n\
+                 #table(columns: (150pt, 150pt, 150pt), column-gutter: {gutter}, \
+                 stroke: none, align: right, [a], [b], [c])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert!(
+                pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table
+                    && i.message.contains("whose size can't be read")),
+                "{gutter}: {:?}",
+                pptx.report.issues
+            );
+        }
+        // Drawn along, the same gaps can be read: a table.
+        let document = compile(
+            "#set page(width: 960pt, height: 300pt)\n\
+             #table(columns: (150pt, 150pt, 150pt), column-gutter: 1fr, \
+             align: right, [a], [b], [c])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(tracks(&tables(&slide)[0], "gridCol", "w").len(), 5);
+    }
+
+    #[test]
+    fn a_right_to_left_table_with_gutters_stays_as_drawn() {
+        // Its columns start right to left.
+        for gutter in ["column-gutter: 12pt", "row-gutter: 6pt", "gutter: 5%"] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 300pt)\n#set text(dir: rtl)\n\
+                 #table(columns: (200pt, 150pt, 100pt), {gutter}, \
+                 [one], [two], [three], [four], [five], [six])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert!(
+                pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table),
+                "{gutter}"
+            );
+            let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+            assert!(slide.contains("<a:t>six</a:t>"), "{gutter}: {slide}");
+        }
+    }
+
+    #[test]
+    fn a_centred_cell_with_a_picture_keeps_its_caption_below_it() {
+        // In the middle of the cell, the caption would go under the
+        // picture: it stays where typst put it, from the cell's top.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), stroke: 1pt, \
+             table.cell(align: horizon + center)[#image(\"pic.png\", height: 40pt) Caption], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let deck = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(deck.report.slides[0].tables, 1);
+        let slide = part(&deck.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert!(slide.contains("<p:pic>"), "{slide}");
+        let table = &tables(&slide)[0];
+        let props = cell_properties(table, "<a:tc>");
+        let props = props.split('>').next().unwrap();
+        assert!(!props.contains("anchor"), "{props}");
+        let top = props.split("marT=\"").nth(1).unwrap().split('"').next().unwrap();
+        let top = top.parse::<f64>().unwrap() / 12700.0;
+        // Below the 40pt picture, in a cell about 150pt tall.
+        assert!(top > 45.0 && top < 100.0, "{props}");
+        // A centred cell with only text is still centred.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), table.cell(align: horizon)[Caption], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let bytes = pptx(&document, &PptxOptions::default()).unwrap().bytes;
+        let slide = part(&bytes, "ppt/slides/slide1.xml").unwrap();
+        let props = cell_properties(&tables(&slide)[0], "<a:tc>");
+        assert!(props.split('>').next().unwrap().contains("anchor=\"ctr\""), "{props}");
+    }
+
+    #[test]
+    fn a_cell_with_text_above_and_below_a_picture_keeps_the_table_as_drawn() {
+        // Written one line after another from the top, the text below the
+        // picture would land on it or under it, whatever the alignment.
+        for cell in [
+            "[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: horizon)[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: bottom)[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: horizon)[one #image(\"pic.png\", height: 30pt) two \
+             #image(\"pic.png\", height: 30pt) three]",
+            "[top text #line(length: 100%) bottom text]",
+        ] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 540pt)\n\
+                 #table(columns: (200pt,) * 3, gutter: 6pt, {cell}, \
+                 [#image(\"pic.png\", height: 30pt) below only], \
+                 [above only #image(\"pic.png\", height: 30pt)])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{cell}");
+            assert!(
+                pptx.report.issues.iter().any(|i| {
+                    i.kind == IssueKind::Table
+                        && i.message.contains(
+                            "a cell holds a shape or a picture between its text",
+                        )
+                }),
+                "{cell}: {:?}",
+                pptx.report.issues
+            );
+            let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+            for text in ["top", "bottom", "three"] {
+                if cell.contains(text) {
+                    assert!(slide.contains(text), "{text}: {slide}");
+                }
+            }
+        }
+        // Text on one side of each cell's pictures: a table.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #table(columns: (200pt,) * 2, gutter: 6pt, \
+             [#image(\"pic.png\", height: 30pt) below only], \
+             [above only #image(\"pic.png\", height: 30pt)])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1, "{:?}", pptx.report.issues);
+    }
+
+    #[test]
+    fn a_bottom_aligned_cell_keeps_its_text_above_its_picture() {
+        // At the cell's bottom, the text would go under the picture: it is
+        // written from the top, where typst put it.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), stroke: 1pt, \
+             table.cell(align: bottom)[Caption #image(\"pic.png\", height: 30pt)], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let deck = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(deck.report.slides[0].tables, 1, "{:?}", deck.report.issues);
+        let slide = part(&deck.bytes, "ppt/slides/slide1.xml").unwrap();
+        let off_y = |from: usize| -> f64 {
+            let y = slide[from..].split("<a:off ").nth(1).unwrap();
+            let y = y.split("y=\"").nth(1).unwrap().split('"').next().unwrap();
+            y.parse::<f64>().unwrap() / 12700.0
+        };
+        let frame = off_y(slide.find("<p:graphicFrame>").unwrap());
+        let picture = off_y(slide.find("<p:pic>").unwrap());
+        let props = cell_properties(&tables(&slide)[0], "<a:tc>");
+        let props = props.split('>').next().unwrap();
+        assert!(!props.contains("anchor"), "{props}");
+        let top = props.split("marT=\"").nth(1).unwrap().split('"').next().unwrap();
+        let top = top.parse::<f64>().unwrap() / 12700.0;
+        // Low in the cell, its line ending above the picture.
+        assert!(top > 60.0 && frame + top + 11.0 < picture, "{top} {frame} {picture}");
+    }
+
+    #[test]
+    fn cells_span_the_gaps_between_their_columns_and_rows() {
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: (50pt, 50pt, 50pt), gutter: 6pt, stroke: 0.5pt + blue, \
+             table.cell(colspan: 2)[Wide], table.cell(rowspan: 2)[Tall], [A], [B], [C])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        assert_eq!(texts(table), "WideTallABC");
+        assert_eq!(tracks(table, "gridCol", "w").len(), 5);
+        assert_eq!(tracks(table, "tr", "h").len(), 5);
+        // The wide cell takes in the gap between its columns, the tall one
+        // the gap between its rows.
+        assert!(table.contains(r#"<a:tc gridSpan="3">"#), "{table}");
+        assert!(table.contains(r#"<a:tc rowSpan="3">"#), "{table}");
+        // Strokes along the cells' edges, none along the gaps' own.
+        let props = cell_properties(table, r#"<a:tc rowSpan="3">"#);
+        assert!(props.contains(r#"<a:lnB w="6350">"#), "{props}");
+    }
+
+    #[test]
+    fn a_gap_table_across_pages_repeats_its_header_and_the_gap_below_it() {
+        let rows = (1..=30)
+            .map(|i| format!("[Row {i}], [{i}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let document = compile(&format!(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: 2, row-gutter: 5pt, table.header([*Name*], [*N*]), {rows})\n"
+        ));
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert!(pptx.report.slides.len() >= 2);
+        let mut seen = String::new();
+        for (i, report) in pptx.report.slides.iter().enumerate() {
+            assert_eq!(report.tables, 1);
+            let slide =
+                part(&pptx.bytes, &format!("ppt/slides/slide{}.xml", i + 1)).unwrap();
+            let table = &tables(&slide)[0];
+            assert!(texts(table).starts_with("NameN"), "{table}");
+            // Header, gap, then a body row and a gap each, but for the last.
+            let heights = tracks(table, "tr", "h");
+            assert_eq!(heights.len() % 2, 1, "{heights:?}");
+            assert!((heights[1] - 5.0).abs() < 0.01, "{heights:?}");
+            seen += &texts(table).replace("NameN", "");
+        }
+        let all: String = (1..=30).map(|i| format!("Row {i}{i}")).collect();
+        assert_eq!(seen, all);
     }
 
     #[test]
@@ -2162,6 +2481,306 @@ mod tests {
         );
     }
 
+    /// Each linked run's text and the slide it jumps to, by slide.
+    fn slide_jumps(model: &DeckModel) -> Vec<Vec<(String, usize)>> {
+        fn item_runs<'a>(item: &'a DeckItem, runs: &mut Vec<&'a TextRun>) {
+            let paragraphs = |ps: &'a [Paragraph], runs: &mut Vec<&'a TextRun>| {
+                runs.extend(ps.iter().flat_map(|p| &p.runs));
+            };
+            match item {
+                DeckItem::TextBox(text_box) => paragraphs(&text_box.paragraphs, runs),
+                DeckItem::Shape { paragraphs: ps, .. } => paragraphs(ps, runs),
+                DeckItem::Table { grid, .. } => {
+                    for cell in grid.iter().flatten() {
+                        paragraphs(&cell.paragraphs, runs);
+                    }
+                }
+                DeckItem::Group { items } => {
+                    for child in items {
+                        item_runs(child, runs);
+                    }
+                }
+                DeckItem::Picture { .. } | DeckItem::Chart { .. } => {}
+            }
+        }
+        model
+            .slides
+            .iter()
+            .map(|slide| {
+                let mut runs = vec![];
+                for item in &slide.items {
+                    item_runs(item, &mut runs);
+                }
+                for fill in &slide.fills {
+                    if let Some(PlaceholderContent::Text(ps)) = &fill.content {
+                        runs.extend(ps.iter().flat_map(|p| &p.runs));
+                    }
+                }
+                runs.iter()
+                    .filter_map(|run| match run.hyperlink {
+                        Some(Hyperlink::Slide { slide }) => {
+                            Some((run.text.clone(), slide))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn outline_entries_and_references_jump_to_their_slides() {
+        // An outline on slide 1 jumps to each heading's slide; a reference
+        // jumps to its heading's slide, and one to a figure on the slide
+        // it is on doesn't jump. Nothing is reported about the links.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #set text(font: \"DejaVu Sans Mono\")\n\
+             #set heading(numbering: \"1.\")\n\
+             #outline()\n#pagebreak()\n\
+             = Background <bg>\nSee @res.\n#pagebreak()\n\
+             = Results <res>\nBack to @bg, and @fig.\n\
+             #figure(rect(width: 40pt), caption: [A box]) <fig>\n",
+        );
+        let (model, report) = deck(&document, &PptxOptions::default()).unwrap();
+        assert!(
+            report.issues.iter().all(|i| i.kind != IssueKind::Link),
+            "{:?}",
+            report.issues
+        );
+        let jumps = slide_jumps(&model);
+        let to = |slide: &[(String, usize)], text: &str| -> Vec<usize> {
+            slide
+                .iter()
+                .filter(|(t, _)| t.contains(text))
+                .map(|(_, s)| *s)
+                .collect()
+        };
+        assert_eq!(jumps.len(), 3, "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Background"), [2], "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Results"), [3], "{jumps:?}");
+        assert!(jumps[0].iter().all(|(_, s)| [2, 3].contains(s)), "{jumps:?}");
+        assert_eq!(to(&jumps[1], "Section"), [3], "{jumps:?}");
+        assert_eq!(to(&jumps[2], "Section"), [2], "{jumps:?}");
+        assert!(to(&jumps[2], "Figure").is_empty(), "{jumps:?}");
+    }
+
+    /// Page ranges of these (start, end) page numbers, `None` for open.
+    fn ranges(list: &[(Option<usize>, Option<usize>)]) -> PageRanges {
+        let page = |n: Option<usize>| n.and_then(std::num::NonZeroUsize::new);
+        PageRanges::new(list.iter().map(|&(a, b)| page(a)..=page(b)).collect())
+    }
+
+    /// Five pages: an outline, then a heading on each page with a note,
+    /// and references between pages 3 and 5.
+    const FIVE_PAGES: &str = "#set page(width: 960pt, height: 540pt)\n\
+         #set text(font: \"DejaVu Sans Mono\")\n\
+         #set heading(numbering: \"1.\")\n\
+         #outline()\n#pagebreak()\n\
+         = Alpha <a>\n#metadata((t: \"Note\", v: \"Note two\")) <pdfpc>\n#pagebreak()\n\
+         = Bravo <b>\nOn to @d.\n#metadata((t: \"Note\", v: \"Note three\")) <pdfpc>\n#pagebreak()\n\
+         = Charlie <c>\n#metadata((t: \"Note\", v: \"Note four\")) <pdfpc>\n#pagebreak()\n\
+         = Delta <d>\nBack to @b.\n#metadata((t: \"Note\", v: \"Note five\")) <pdfpc>\n";
+
+    #[test]
+    fn the_selected_pages_become_the_slides_in_order() {
+        // Pages 5, 3 and 1, asked for in that order, are slides 1 to 3 in
+        // the document's order, each with its page's notes.
+        let document = compile(FIVE_PAGES);
+        let options = PptxOptions {
+            timestamp: Some("2026-01-01T00:00:00Z".into()),
+            pages: Some(ranges(&[
+                (Some(5), Some(5)),
+                (Some(3), Some(3)),
+                (None, Some(1)),
+            ])),
+            ..PptxOptions::default()
+        };
+        let pptx = pptx(&document, &options).unwrap();
+        assert_eq!(slides(&pptx.bytes).len(), 3);
+        let slide =
+            |k: usize| part(&pptx.bytes, &format!("ppt/slides/slide{k}.xml")).unwrap();
+        assert!(slide(1).contains("Contents"), "{}", slide(1));
+        assert!(
+            slide(2).contains("Bravo") && !slide(2).contains("Alpha"),
+            "{}",
+            slide(2)
+        );
+        assert!(
+            slide(3).contains("Delta") && !slide(3).contains("Charlie"),
+            "{}",
+            slide(3)
+        );
+        let notes =
+            |k: usize| part(&pptx.bytes, &format!("ppt/notesSlides/notesSlide{k}.xml"));
+        let rels = |k: usize| {
+            part(&pptx.bytes, &format!("ppt/slides/_rels/slide{k}.xml.rels")).unwrap()
+        };
+        assert!(!rels(1).contains("notesSlide"), "{}", rels(1));
+        assert!(rels(2).contains("notesSlide1.xml"), "{}", rels(2));
+        assert!(rels(3).contains("notesSlide2.xml"), "{}", rels(3));
+        assert!(notes(1).unwrap().contains("<a:t>Note three</a:t>"));
+        assert!(notes(2).unwrap().contains("<a:t>Note five</a:t>"));
+        assert!(notes(3).is_none());
+        // What the report says is said of the slides the deck has.
+        assert!(
+            pptx.report.slides.iter().map(|s| s.slide).eq(1..=3),
+            "{:?}",
+            pptx.report.slides
+        );
+        assert!(pptx.report.issues.iter().all(|i| (1..=3).contains(&i.slide)));
+    }
+
+    #[test]
+    fn a_selected_page_is_the_slide_the_whole_deck_has() {
+        // Without links, a page's slide is the same with or without the
+        // pages around it (only the shapes' ids, counted across the deck,
+        // differ in the file).
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             = One\nFirst page.\n#pagebreak()\n\
+             = Two\n#rect(width: 40pt, fill: red)\n- a list\n#pagebreak()\n\
+             = Three\nLast page.\n",
+        );
+        let one = PptxOptions {
+            pages: Some(ranges(&[(Some(2), Some(2))])),
+            ..PptxOptions::default()
+        };
+        let (all, _) = deck(&document, &PptxOptions::default()).unwrap();
+        let (one, _) = deck(&document, &one).unwrap();
+        assert_eq!(one.slides.len(), 1);
+        assert_eq!(one.slides[0], all.slides[1]);
+        assert!(!one.slides[0].items.is_empty());
+    }
+
+    #[test]
+    fn links_to_pages_left_out_are_left_off() {
+        // Pages 1, 3 and 5: the outline's entries for pages 3 and 5 jump
+        // to slides 2 and 3, those for pages 2 and 4 are left off with a
+        // warning; the references between pages 3 and 5 jump.
+        let document = compile(FIVE_PAGES);
+        let options = PptxOptions {
+            pages: Some(ranges(&[
+                (Some(1), Some(1)),
+                (Some(3), Some(3)),
+                (Some(5), None),
+            ])),
+            ..PptxOptions::default()
+        };
+        let (model, report) = deck(&document, &options).unwrap();
+        let jumps = slide_jumps(&model);
+        let to = |slide: &[(String, usize)], text: &str| -> Vec<usize> {
+            slide
+                .iter()
+                .filter(|(t, _)| t.contains(text))
+                .map(|(_, s)| *s)
+                .collect()
+        };
+        assert_eq!(jumps.len(), 3, "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Bravo"), [2], "{jumps:?}");
+        assert_eq!(to(&jumps[0], "Delta"), [3], "{jumps:?}");
+        assert!(to(&jumps[0], "Alpha").is_empty(), "{jumps:?}");
+        assert!(to(&jumps[0], "Charlie").is_empty(), "{jumps:?}");
+        assert!(jumps[0].iter().all(|(_, s)| [2, 3].contains(s)), "{jumps:?}");
+        assert_eq!(to(&jumps[1], "Section"), [3], "{jumps:?}");
+        assert_eq!(to(&jumps[2], "Section"), [2], "{jumps:?}");
+
+        let links: Vec<&Issue> =
+            report.issues.iter().filter(|i| i.kind == IssueKind::Link).collect();
+        assert!(links.iter().all(|i| i.slide == 1), "{links:?}");
+        for page in [2, 4] {
+            assert!(
+                links.iter().any(|i| i
+                    .message
+                    .contains(&format!("links to page {page}, which isn't exported"))),
+                "{links:?}"
+            );
+        }
+        assert!(links.iter().all(|i| !i.message.contains("page 3")), "{links:?}");
+
+        // Every page exported: no link is left off.
+        let (_, report) = deck(&document, &PptxOptions::default()).unwrap();
+        assert!(
+            report.issues.iter().all(|i| i.kind != IssueKind::Link),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn a_link_from_a_page_left_out_onto_an_exported_one_warns() {
+        // The link starts on page 1 and goes on onto page 2; with page 2
+        // alone exported, its text there is left without the link and the
+        // report says so.
+        let document = compile(
+            "#set page(width: 960pt, height: 200pt)\n\
+             #set text(font: \"DejaVu Sans Mono\")\n\
+             #v(80pt)\n\
+             #link(<far>)[#lorem(120)]\n\
+             #pagebreak()\n\
+             = Far <far>\n",
+        );
+        assert_eq!(document.pages().len(), 3);
+        let options = PptxOptions {
+            pages: Some(ranges(&[(Some(2), Some(2))])),
+            ..PptxOptions::default()
+        };
+        let (_, report) = deck(&document, &options).unwrap();
+        let links: Vec<&Issue> =
+            report.issues.iter().filter(|i| i.kind == IssueKind::Link).collect();
+        assert_eq!(links.len(), 1, "{:?}", report.issues);
+        assert!(
+            links[0].message.contains("links to page 3, which isn't exported"),
+            "{links:?}"
+        );
+    }
+
+    #[test]
+    fn pages_that_select_no_page_are_an_error() {
+        let document = compile(SLIDE);
+        let options = PptxOptions {
+            pages: Some(ranges(&[(Some(2), None)])),
+            ..PptxOptions::default()
+        };
+        let err = pptx(&document, &options).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no page to export: --pages selects none of the document's 1 page"
+        );
+    }
+
+    #[test]
+    fn a_link_inside_an_outline_entry_keeps_its_own_target() {
+        // The heading's own link stays a URL in the outline; the rest of
+        // the entry jumps to the heading's slide.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #set text(font: \"DejaVu Sans Mono\")\n\
+             #outline()\n#pagebreak()\n\
+             = About #link(\"https://example.com\")[the site]\n",
+        );
+        let (model, _) = deck(&document, &PptxOptions::default()).unwrap();
+        let runs: Vec<&TextRun> = model.slides[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DeckItem::TextBox(text_box) => Some(&text_box.paragraphs),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|p| &p.runs)
+            .collect();
+        let link = |text: &str| {
+            runs.iter()
+                .find(|r| r.text.contains(text))
+                .unwrap_or_else(|| panic!("{text:?} in {runs:?}"))
+                .hyperlink
+                .clone()
+        };
+        assert_eq!(link("About"), Some(Hyperlink::Slide { slide: 2 }));
+        assert_eq!(link("the site"), Some(Hyperlink::Url("https://example.com".into())));
+    }
+
     /// The deck template's placeholder fill, as its PDF preview lays one
     /// out: at the placeholder's frame less its text insets (and 1.6 pt
     /// lower), in a box of that size; content more than 3 pt taller than
@@ -2345,7 +2964,7 @@ mod tests {
 
     /// The package errors `pptx verify` finds in `deck`.
     fn package_errors(document: &PagedDocument, deck: &[u8]) -> Vec<String> {
-        crate::verify::verify_pptx_bytes(document, deck)
+        crate::verify::verify_pptx_bytes(document, deck, None)
             .unwrap()
             .assets
             .errors

@@ -6,7 +6,9 @@
 //! `ppt/media/imageN` and `ppt/charts/chartN` parts.
 
 use super::{ChartId, Frame, MediaId, Paragraph, TableCell, TextDirection};
-use crate::model::{Fill, ImageFit, ShapeKind, ShapeTextStyle, Stroke, VAlign};
+use crate::model::{
+    Fill, Hyperlink, ImageFit, ShapeKind, ShapeTextStyle, Stroke, VAlign,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Slide {
@@ -65,6 +67,8 @@ pub struct TextBox {
     /// What readers without Office Math show instead, when the box holds an
     /// equation: a picture of it.
     pub fallback: Option<Box<Item>>,
+    /// Clockwise turn in degrees about the frame's centre; 0 is upright.
+    pub rotation_deg: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +80,8 @@ pub struct Picture {
     pub natural_w_pt: Option<f64>,
     pub natural_h_pt: Option<f64>,
     pub alt: Option<String>,
+    /// Clockwise turn in degrees about the frame's centre; 0 is upright.
+    pub rotation_deg: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,10 +92,17 @@ pub struct Shape {
     pub fill: Option<Fill>,
     /// Corner radius for roundRect shapes (in points)
     pub corner_radius_pt: Option<f64>,
+    /// A line drawn from the frame's bottom-right to its top-left.
+    pub reversed: bool,
     /// Text content inside the shape (for shapes with text)
     pub paragraphs: Option<Vec<Paragraph>>,
     /// Text styling options for shape text
     pub text_style: Option<ShapeTextStyle>,
+    /// Clockwise turn in degrees about the frame's centre; 0 is upright.
+    pub rotation_deg: f64,
+    /// Where clicking the shape goes; lowered to `a:hlinkClick` on its
+    /// `p:cNvPr`.
+    pub link: Option<Hyperlink>,
 }
 
 /// Horizontal alignment for tables within placeholders.

@@ -77,6 +77,10 @@ pub struct TextStyle {
     /// Text color, written as `a:rPr/a:solidFill/a:srgbClr` (hex `RRGGBB`); `None` inherits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// How opaque the text color is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
     /// Superscript/subscript shift (`a:rPr/@baseline`); `None` = normal baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineShift>,
@@ -311,6 +315,10 @@ pub struct Stroke {
     /// it to the application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<LineCap>,
+    /// How opaque the line is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
 }
 
 /// A line's dash pattern.
@@ -415,6 +423,10 @@ pub struct Fill {
     /// Fill color (`a:solidFill/a:srgbClr`); `None` emits no fill element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgb>,
+    /// How opaque the fill is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +485,10 @@ pub struct TableCell {
     /// Cell background (`a:tcPr/a:solidFill`); `None` inherits the table style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Rgb>,
+    /// How opaque the background is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_alpha: Option<u8>,
     /// Vertical anchor (`a:tcPr/@anchor`); `None` omits the attribute (top).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v_align: Option<VAlign>,
@@ -495,6 +511,11 @@ pub struct TableCell {
     /// OOXML's defaults (0.1 in left and right, 0.05 in top and bottom).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margins: Option<CellMargins>,
+    /// A place in a gap typst left between columns or rows (a gutter): it
+    /// holds nothing, and its empty paragraph is as small as `PowerPoint`
+    /// allows, so a row of gaps is as thin as typst drew it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gap: bool,
 }
 
 /// A table cell's text insets in points.
@@ -559,6 +580,10 @@ pub struct BorderSide {
     /// Line cap (`@cap`); `None` leaves it to the application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<LineCap>,
+    /// How opaque the border is, from 0 (not at all) to 255
+    /// (`a:srgbClr/a:alpha`); `None` is opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueHint};
 
-use super::{ProcessArgs, WorldArgs};
+use super::{Pages, ProcessArgs, WorldArgs};
 
 /// Exports PPTX decks with checks, verifies them, and lists a template's
 /// layouts.
@@ -103,6 +103,20 @@ pub struct PptxExportCommand {
     )]
     pub output_flag: Option<PathBuf>,
 
+    /// Which pages to export. When unspecified, all pages are exported.
+    ///
+    /// Pages to export are separated by commas, and can be either simple page
+    /// numbers (e.g. '2,5' to export only pages 2 and 5) or page ranges (e.g.
+    /// '2,3-6,8-' to export page 2, pages 3 to 6 (inclusive), page 8 and any
+    /// pages after it). Each page becomes its slides, in the document's
+    /// order; a link to a page left out is left off.
+    ///
+    /// Page numbers are one-indexed and correspond to physical page numbers in
+    /// the document (therefore not being affected by the document's page
+    /// counter).
+    #[arg(long = "pages", value_delimiter = ',')]
+    pub pages: Option<Vec<Pages>>,
+
     /// Verifies the exported deck (see `typst pptx verify --help`).
     #[arg(long)]
     pub verify: bool,
@@ -140,6 +154,12 @@ pub struct PptxVerifyCommand {
     /// Path to the PPTX deck to check [default: <INPUT>.pptx].
     #[clap(value_name = "DECK.pptx", value_hint = ValueHint::FilePath)]
     pub pptx: Option<PathBuf>,
+
+    /// The pages the deck was exported with (`--pages` of `typst compile`
+    /// or `typst pptx export`): only their text is checked. When
+    /// unspecified, every page's is.
+    #[arg(long = "pages", value_delimiter = ',')]
+    pub pages: Option<Vec<Pages>>,
 
     /// Writes the JSON verify report to this file.
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]

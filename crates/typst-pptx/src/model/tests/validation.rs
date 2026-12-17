@@ -103,6 +103,8 @@ fn deck_model_validate_reports_missing_asset_handles() {
                 bounds: sample_rect(),
                 fit: crate::model::ImageFit::Stretch,
                 embedded: None,
+                alt: None,
+                rotation_deg: 0.0,
             }],
         }],
         ..DeckModel::default()
