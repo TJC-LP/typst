@@ -171,9 +171,17 @@ pub(crate) struct TableRead {
     /// Column widths and row heights, in pt.
     pub columns: Vec<f64>,
     pub rows: Vec<f64>,
-    /// How many of its first rows are header rows (`table.header`).
+    /// Which of its rows are gaps typst left between rows (a row gutter).
+    pub gap_rows: Vec<bool>,
+    /// How many of its first rows are header rows (`table.header`), with
+    /// the gap below them.
     pub header_rows: usize,
+    /// Its cells, then a cell for each place in a gap between its columns
+    /// or rows that no cell covers.
     pub cells: Vec<CellRead>,
+    /// Whether its cells draw pictures or shapes, which stay on the page
+    /// over the table, where typst drew them.
+    pub overlaid: bool,
 }
 
 /// One cell of a [`TableRead`]: where it starts in the table's grid, what
@@ -195,6 +203,9 @@ pub(crate) struct CellRead {
     pub v_align: VAlign,
     /// The table's strokes along its edges.
     pub borders: CellBorders,
+    /// Whether it is a place in a gap between columns or rows, which holds
+    /// nothing.
+    pub gap: bool,
 }
 
 /// A labelled placeholder's extent on the page: everything drawn between
@@ -733,6 +744,9 @@ struct FoundTable {
     placeholder: Option<usize>,
     /// Why it stays as typst drew it, as shapes and text boxes.
     why_not: Option<&'static str>,
+    /// Its gutters, the gaps between its columns and between its rows, as
+    /// set on it.
+    gutters: [Option<TrackSizings>; 2],
 }
 
 /// A cell, as its tag says: the grid layouter tags each cell with the cell
@@ -925,9 +939,9 @@ struct Walker {
     media: Vec<FoundMedia>,
     /// Direct text boxes, with the page each is on.
     text_boxes: Vec<(usize, DirectBox)>,
-    /// The graphics drawn in a table, by frame order: its part, and whether
-    /// a cell drew it (else the table did: a fill or a stroke).
-    in_table: BTreeMap<usize, (usize, bool)>,
+    /// The graphics drawn in a table, by frame order: its part, and the
+    /// cell that drew it (else the table did: a fill or a stroke).
+    in_table: BTreeMap<usize, (usize, Option<usize>)>,
     equations: Vec<FoundEquation>,
     /// The groups being walked, outermost first.
     groups: Vec<OpenGroup>,
@@ -1316,16 +1330,6 @@ impl Walker {
             if let Some((outer, _)) = self.table_context() {
                 self.tables[outer].why_not.get_or_insert("it holds another table");
             }
-            // Its cells start past the gaps between them: a `PowerPoint`
-            // table has no gaps, and its cells would take them in.
-            let gapped = |gutter: Option<&TrackSizings>| {
-                gutter.is_some_and(|g| {
-                    g.0.iter().any(|s| !matches!(s, Sizing::Rel(r) if r.is_zero()))
-                })
-            };
-            let why_not = (gapped(table.column_gutter.as_option().as_ref())
-                || gapped(table.row_gutter.as_option().as_ref()))
-            .then_some("it has gutters between its columns or rows");
             let placeholder = self.tags.iter().rev().find_map(|t| match t.kind {
                 TagKind::Placeholder(i) => Some(i),
                 _ => None,
@@ -1338,7 +1342,11 @@ impl Walker {
                 frames: None,
                 cells: vec![],
                 placeholder,
-                why_not,
+                why_not: None,
+                gutters: [
+                    table.column_gutter.as_option().clone(),
+                    table.row_gutter.as_option().clone(),
+                ],
             });
         } else if let Some(cell) = elem.to_packed::<TableCell>()
             && let Some((t, _)) = self.table_context()
@@ -2202,6 +2210,7 @@ impl Walker {
             cells: vec![],
             placeholder: found.placeholder,
             why_not: found.why_not,
+            gutters: found.gutters.clone(),
         });
         self.tags[i].kind = TagKind::Table(part);
         Some((part, None))
@@ -2211,7 +2220,7 @@ impl Walker {
     /// own, or something a cell holds.
     fn mark_in_table(&mut self, order: usize) {
         if let Some((t, cell)) = self.table_context() {
-            self.in_table.insert(order, (t, cell.is_some()));
+            self.in_table.insert(order, (t, cell));
         }
     }
 
@@ -3076,9 +3085,10 @@ impl Walker {
             }
         }
 
-        // Tables: each part whose cells hold only text becomes a PowerPoint
-        // table, read off its cells and the strokes typst drew; the fills
-        // and strokes it drew go. Others stay as typst drew them.
+        // Tables: each part whose cells hold text, and pictures and shapes
+        // apart from it, becomes a PowerPoint table, read off its cells and
+        // the strokes typst drew; the fills and strokes it drew go, the
+        // pictures and shapes stay over it. Others stay as typst drew them.
         let mut tables: BTreeMap<usize, (usize, Vec<Rect>)> = BTreeMap::new();
         for t in 0..self.tables.len() {
             if let Some((index, contents)) = self.table(t) {
@@ -3406,9 +3416,45 @@ impl Walker {
         }
         let page = self.tables[t].page;
         let in_table = &self.in_table;
-        let mine = |g: &Graphic, cell: bool| in_table.get(&g.order()) == Some(&(t, cell));
+        let mine = |g: &Graphic, cell: bool| {
+            in_table
+                .get(&g.order())
+                .is_some_and(|&(part, c)| part == t && c.is_some() == cell)
+        };
         let graphics = &self.pages.get(&page)?.graphics;
-        let in_cell = graphics.iter().any(|g| mine(g, true));
+        // What a cell draws (a picture, a shape) goes over the table where
+        // typst drew it, and the cell's text is written from where typst
+        // put its first line. Text in the same lines as a picture would go
+        // under it, or where the picture was, in the table's cell; and text
+        // both above and below one would be written one line after another,
+        // on or under it. Either keeps the table as typst drew it.
+        let runs = &self.runs;
+        // The top and bottom of each line of text in cell `c`.
+        let text_of = |c: usize| {
+            runs.iter().filter(move |raw| raw.cell == Some((t, c))).map(|raw| {
+                let size = raw.run.style.size;
+                (raw.y - raw.run.ascent * size, raw.y + raw.run.descent * size)
+            })
+        };
+        let in_cell: Vec<&Graphic> = graphics.iter().filter(|g| mine(g, true)).collect();
+        let overlaid = !in_cell.is_empty();
+        // The cells that draw something over the table, with the top and
+        // bottom of what they draw.
+        let mut drawing: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+        let mut beside_text = false;
+        for g in &in_cell {
+            let Some(&(_, Some(c))) = in_table.get(&g.order()) else { continue };
+            let rect = g.rect();
+            beside_text |= text_of(c)
+                .any(|(top, bottom)| bottom.min(rect.bottom()) - top.max(rect.y) > 0.5);
+            let span = drawing.entry(c).or_insert((rect.y, rect.bottom()));
+            *span = (span.0.min(rect.y), span.1.max(rect.bottom()));
+        }
+        // A cell whose text isn't all above or all below what it draws.
+        let between_text = drawing.iter().any(|(&c, &(top, bottom))| {
+            !text_of(c).all(|(_, b)| b <= top + 0.5)
+                && !text_of(c).all(|(t, _)| t >= bottom - 0.5)
+        });
         // The strokes along each cell's edges.
         let lines: Vec<(Rect, &Outline)> = graphics
             .iter()
@@ -3443,31 +3489,61 @@ impl Walker {
                 .reduce(f64::max)
         };
         let drawn = (ends(true), ends(false));
+        // Where each of its fills and strokes ends, right and bottom: a
+        // fill's edge, a stroke's line (not its ends). A gap between its
+        // columns or rows starts there.
+        let mut edges = [vec![], vec![]];
+        for g in graphics.iter().filter(|g| mine(g, false)) {
+            match g {
+                Graphic::Shape { kind: ShapeKind::Line, rect, stroke, .. } => {
+                    let half = stroke.as_ref().map_or(0.0, |s| s.width / 2.0);
+                    if rect.w < 0.01 {
+                        edges[0].push(rect.x);
+                        edges[1].push(rect.bottom() - half);
+                    } else if rect.h < 0.01 {
+                        edges[0].push(rect.right() - half);
+                        edges[1].push(rect.y);
+                    }
+                }
+                Graphic::Shape { kind: ShapeKind::Rect, fill: Some(_), rect, .. } => {
+                    edges[0].push(rect.right());
+                    edges[1].push(rect.bottom());
+                }
+                _ => {}
+            }
+        }
         let found = &self.tables[t];
         let mut why_not = found.why_not;
-        if in_cell {
-            why_not = Some("a cell holds a shape or a picture");
+        if beside_text {
+            why_not = Some("a cell holds a shape or a picture beside its text");
+        } else if between_text {
+            why_not = Some("a cell holds a shape or a picture between its text");
         }
         let frames = found.frames;
         let drawn = (
             drawn.0.into_iter().chain(frames.map(Rect::right)).reduce(f64::max),
             drawn.1.into_iter().chain(frames.map(Rect::bottom)).reduce(f64::max),
         );
-        let grid = why_not.is_none().then(|| Grid::new(found, drawn)).flatten();
-        let Some(grid) = grid else {
-            let why = why_not.unwrap_or("its cells aren't in rows and columns");
-            self.issue_on(
-                page,
-                IssueKind::Table,
-                format!("a table stays as typst drew it: {why}"),
-            );
-            return None;
+        let grid = match why_not {
+            Some(why) => Err(why),
+            None => Grid::new(found, drawn, &edges),
+        };
+        let grid = match grid {
+            Ok(grid) => grid,
+            Err(why) => {
+                self.issue_on(
+                    page,
+                    IssueKind::Table,
+                    format!("a table stays as typst drew it: {why}"),
+                );
+                return None;
+            }
         };
 
         let mut cells = vec![];
         let mut contents = vec![];
         let mut fill_issues = vec![];
-        for (cell, rect) in found.cells.iter().zip(&grid.rects) {
+        for (c, (cell, rect)) in found.cells.iter().zip(&grid.rects).enumerate() {
             let size = cell.text_size.unwrap_or(11.0);
             let side = |v: &Option<Rel<Length>>, of: f64| {
                 v.as_ref().map_or(0.0, |r| {
@@ -3489,11 +3565,12 @@ impl Walker {
             if let Some(why) = cell.fill_issue {
                 fill_issues.push(why);
             }
+            let [row, rowspan, column, colspan] = grid.cells[cells.len()];
             cells.push(CellRead {
-                row: grid.cells[cells.len()].0,
-                column: cell.column,
-                rowspan: grid.cells[cells.len()].1,
-                colspan: cell.colspan,
+                row,
+                column,
+                rowspan,
+                colspan,
                 rect: *rect,
                 inset,
                 fill: cell.fill,
@@ -3502,27 +3579,52 @@ impl Walker {
                     Some(HAlignment::Right | HAlignment::End) => Some(ParaAlign::Right),
                     _ => None,
                 },
+                // A cell that draws a picture or a shape above or below its
+                // text keeps its text where typst put it, from the top: in
+                // the middle or at the bottom of the cell, it could go under
+                // the picture.
                 v_align: match cell.align.1 {
+                    _ if drawing.contains_key(&c) => VAlign::Top,
                     Some(VAlignment::Horizon) => VAlign::Middle,
                     Some(VAlignment::Bottom) => VAlign::Bottom,
                     _ => VAlign::Top,
                 },
                 borders: borders(*rect, &lines),
+                gap: false,
             });
         }
+        // The gaps between columns and rows: empty, with the strokes typst
+        // drew along them.
+        for &(row, column, rect) in &grid.gap_cells {
+            cells.push(CellRead {
+                row,
+                column,
+                rowspan: 1,
+                colspan: 1,
+                rect,
+                inset: [0.0; 4],
+                fill: None,
+                align: None,
+                v_align: VAlign::Top,
+                borders: borders(rect, &lines),
+                gap: true,
+            });
+        }
+        let [_, gap_rows] = grid.gaps;
         let table = TableRead {
             order: found.order,
             rect: grid.rect,
             placeholder: found.placeholder.map(|p| self.placeholders[p].name.clone()),
             columns: grid.columns,
             rows: grid.rows,
+            gap_rows,
             header_rows: grid.header_rows,
             cells,
+            overlaid,
         };
         let in_table = &self.in_table;
         let read = self.pages.get_mut(&page)?;
-        read.graphics
-            .retain(|g| in_table.get(&g.order()) != Some(&(t, false)));
+        read.graphics.retain(|g| in_table.get(&g.order()) != Some(&(t, None)));
         for why in fill_issues {
             read.issues.push(Issue::new(
                 page,
@@ -3591,32 +3693,46 @@ impl Walker {
 }
 
 /// A table part's grid, as typst laid it out: column widths and row
-/// heights from where its cells start, and each cell's rectangle, row and
-/// rowspan in the part's own rows (a part on a later page starts with the
-/// rows it repeats).
+/// heights from where its cells start, and each cell's rectangle and place
+/// in the part's own rows (a part on a later page starts with the rows it
+/// repeats). A gap typst left between two columns or rows (a gutter) is a
+/// column or row of its own, which no cell starts in: a `PowerPoint` table
+/// has no gaps, and its cells would take them in.
 struct Grid {
     rect: Rect,
     columns: Vec<f64>,
     rows: Vec<f64>,
+    /// Which of its columns and rows are gaps.
+    gaps: [Vec<bool>; 2],
     header_rows: usize,
     rects: Vec<Rect>,
-    /// Per cell: its row and rowspan in the part's rows.
-    cells: Vec<(usize, usize)>,
+    /// Per cell: its row, rowspan, column and colspan in the grid's rows
+    /// and columns, the gaps it spans included.
+    cells: Vec<[usize; 4]>,
+    /// Where a gap's column or row has no cell over it: its row, column
+    /// and rectangle.
+    gap_cells: Vec<(usize, usize, Rect)>,
 }
 
 impl Grid {
     /// `drawn`: where what the table drew outside its cells (its frames,
-    /// fills and strokes) ends, right and bottom.
-    fn new(found: &FoundTable, drawn: (Option<f64>, Option<f64>)) -> Option<Self> {
+    /// fills and strokes) ends, right and bottom. `edges`: where each of
+    /// its fills and strokes ends, right and bottom (see [`gap_start`]).
+    fn new(
+        found: &FoundTable,
+        drawn: (Option<f64>, Option<f64>),
+        edges: &[Vec<f64>; 2],
+    ) -> Result<Self, &'static str> {
+        const NO_GRID: &str = "its cells aren't in rows and columns";
         let cells = &found.cells;
-        let n = cells.iter().map(|c| c.column + c.colspan).max()?;
+        let n = cells.iter().map(|c| c.column + c.colspan).max().ok_or(NO_GRID)?;
         // Its rows here, in order: those a cell starts in.
         let rows: BTreeSet<usize> = cells.iter().map(|c| c.row).collect();
         let rows: Vec<usize> = rows.into_iter().collect();
         let mut tops = vec![f64::INFINITY; rows.len()];
         let mut lefts = vec![None::<f64>; n + 1];
         for c in cells {
-            let r = rows.binary_search(&c.row).ok()?;
+            let r = rows.binary_search(&c.row).map_err(|_| NO_GRID)?;
             tops[r] = tops[r].min(c.y);
             let left = lefts[c.column].get_or_insert(c.x);
             *left = left.min(c.x);
@@ -3633,7 +3749,7 @@ impl Grid {
         // At the bottom, what it drew below its last row's top is that
         // row's edge: its text ends at its last baseline (typst's default
         // bottom edge), above the descent counted here.
-        let last = *rows.last()?;
+        let last = *rows.last().ok_or(NO_GRID)?;
         let text_bottom = cells
             .iter()
             .filter(|c| c.row + c.rowspan > last)
@@ -3644,6 +3760,7 @@ impl Grid {
             drawn => drawn.map_or(text_bottom, |d| d.max(text_bottom)),
         };
         let left = cells.iter().map(|c| c.x).fold(f64::INFINITY, f64::min);
+        let known = lefts.iter().map(Option::is_some).collect::<Vec<_>>();
         lefts[0] = Some(left);
         lefts[n] = Some(right);
         // A column no cell starts in shares the room before the next
@@ -3652,34 +3769,119 @@ impl Grid {
         let mut last = 0;
         for i in 1..=n {
             if let Some(x) = lefts[i] {
-                let from = lefts[last]?;
+                let from = lefts[last].ok_or(NO_GRID)?;
                 for (k, bound) in bounds.iter_mut().enumerate().take(i + 1).skip(last) {
                     *bound = from + (x - from) * (k - last) as f64 / (i - last) as f64;
                 }
                 last = i;
             }
         }
-        let columns: Vec<f64> = bounds.windows(2).map(|w| w[1] - w[0]).collect();
         let mut row_bounds = tops.clone();
         row_bounds.push(bottom);
-        let heights: Vec<f64> = row_bounds.windows(2).map(|w| w[1] - w[0]).collect();
-        if columns.iter().chain(&heights).any(|&v| v.is_nan() || v <= 0.1) {
-            return None;
+        // Its columns and rows start one after the other, left to right and
+        // top to bottom (not so in a right-to-left table, whose first
+        // column is on the right).
+        let increasing = |starts: &[f64]| starts.windows(2).all(|w| w[0] + 0.1 < w[1]);
+        if !increasing(&bounds) || !increasing(&row_bounds) {
+            return Err(NO_GRID);
         }
+
+        // Where each column and row ends: before the gap to the next one,
+        // where typst left one. A gap shows where something the table drew
+        // ends before the next one starts; where nothing does, the gutter
+        // set on the table says how wide it is, when that is a length. A
+        // gutter of a fraction or a ratio, with nothing drawn along it,
+        // can't be read: the cell before it would take it in, and its text,
+        // aligned right or centred, would move by it.
+        let size = cells.iter().find_map(|c| c.text_size).unwrap_or(11.0);
+        let ends = |starts: &[f64],
+                    edges: &[f64],
+                    axis: usize,
+                    track: &dyn Fn(usize) -> usize,
+                    known: &dyn Fn(usize) -> bool| {
+            (0..starts.len() - 1)
+                .map(|i| {
+                    let next = starts[i + 1];
+                    // Between columns no cell starts in, there is nothing
+                    // to tell a gap by.
+                    if i + 2 == starts.len() || !known(i) {
+                        return Ok(next);
+                    }
+                    let gutter = found.gutters[axis].as_ref();
+                    let end = gap_start(edges, starts[i], next)
+                        .or_else(|| {
+                            fixed_gutter(gutter, track(i), size).map(|g| next - g)
+                        })
+                        .ok_or(
+                            "it has gutters between its columns or rows whose size \
+                             can't be read",
+                        )?;
+                    Ok(end.max(starts[i]).min(next))
+                })
+                .collect::<Result<Vec<f64>, &'static str>>()
+        };
+        let column_ends =
+            ends(&bounds, &edges[0], 0, &|i| i, &|i| known[i] && known[i + 1])?;
+        let row_ends = ends(&row_bounds, &edges[1], 1, &|r| rows[r], &|_| true)?;
+
+        // The grid's tracks, gaps included: each one's start and size, and
+        // where each column and row of the table's is among them.
+        let tracks = |starts: &[f64], ends: &[f64]| {
+            let mut out = vec![];
+            let mut at = vec![];
+            for (i, &end) in ends.iter().enumerate() {
+                at.push(out.len());
+                out.push((starts[i], end - starts[i], false));
+                let gap = starts[i + 1] - end;
+                if gap > 0.1 {
+                    out.push((end, gap, true));
+                }
+            }
+            (out, at)
+        };
+        let (columns, column_at) = tracks(&bounds, &column_ends);
+        let (heights, row_at) = tracks(&row_bounds, &row_ends);
+        if columns.iter().chain(&heights).any(|t| t.1.is_nan() || t.1 <= 0.1) {
+            return Err(NO_GRID);
+        }
+
         let mut rects = vec![];
         let mut spans = vec![];
+        let mut covered = BTreeSet::new();
         for c in cells {
-            let r = rows.binary_search(&c.row).ok()?;
+            let r = rows.binary_search(&c.row).map_err(|_| NO_GRID)?;
             let span =
                 rows[r..].iter().take_while(|&&row| row < c.row + c.rowspan).count();
+            let (last_row, last_column) = (r + span - 1, c.column + c.colspan - 1);
             rects.push(Rect::new(
                 bounds[c.column],
                 row_bounds[r],
-                bounds[c.column + c.colspan] - bounds[c.column],
-                row_bounds[r + span] - row_bounds[r],
+                column_ends[last_column] - bounds[c.column],
+                row_ends[last_row] - row_bounds[r],
             ));
-            spans.push((r, span));
+            let cell = [
+                row_at[r],
+                row_at[last_row] + 1 - row_at[r],
+                column_at[c.column],
+                column_at[last_column] + 1 - column_at[c.column],
+            ];
+            for row in cell[0]..cell[0] + cell[1] {
+                for column in cell[2]..cell[2] + cell[3] {
+                    covered.insert((row, column));
+                }
+            }
+            spans.push((r, cell));
         }
+        let mut gap_cells = vec![];
+        for (row, &(y, h, row_gap)) in heights.iter().enumerate() {
+            for (column, &(x, w, column_gap)) in columns.iter().enumerate() {
+                if (row_gap || column_gap) && !covered.contains(&(row, column)) {
+                    gap_cells.push((row, column, Rect::new(x, y, w, h)));
+                }
+            }
+        }
+        // Its header rows, and the gap below them, which typst repeats
+        // with them.
         let header_rows = (0..rows.len())
             .take_while(|&r| {
                 cells
@@ -3689,19 +3891,58 @@ impl Grid {
                     .all(|(c, _)| c.header)
             })
             .count();
-        Some(Self {
+        let header_rows = match header_rows {
+            0 => 0,
+            h => row_at.get(h).copied().unwrap_or(heights.len()),
+        };
+        Ok(Self {
             rect: Rect::new(
                 bounds[0],
                 row_bounds[0],
                 bounds[n] - bounds[0],
                 bottom - row_bounds[0],
             ),
-            columns,
-            rows: heights,
+            gaps: [
+                columns.iter().map(|t| t.2).collect(),
+                heights.iter().map(|t| t.2).collect(),
+            ],
+            columns: columns.iter().map(|t| t.1).collect(),
+            rows: heights.iter().map(|t| t.1).collect(),
             header_rows,
             rects,
-            cells: spans,
+            cells: spans.into_iter().map(|s| s.1).collect(),
+            gap_cells,
         })
+    }
+}
+
+/// Where a gap between a column or row starting at `from` and the next,
+/// starting at `to`, starts: where the last of the table's fills and
+/// strokes that end between them (`edges`) ends. `None` when none does,
+/// or the gap is too thin to tell.
+fn gap_start(edges: &[f64], from: f64, to: f64) -> Option<f64> {
+    edges
+        .iter()
+        .copied()
+        .filter(|&e| e > from + 0.1 && e < to - 0.1)
+        .reduce(f64::max)
+}
+
+/// The size of a table's `n`th gutter, in pt, where its sizing fixes one:
+/// none, `auto` (a gutter holds nothing to size it by) or a length (an em
+/// at the text's `size`); the last of its tracks repeats, as typst repeats
+/// it. `None` for a size relative to the room the table has, or a fraction
+/// of what is left of it.
+fn fixed_gutter(gutter: Option<&TrackSizings>, n: usize, size: f64) -> Option<f64> {
+    let Some(tracks) = gutter.map(|g| &g.0) else {
+        return Some(0.0);
+    };
+    match tracks.get(n).or(tracks.last()) {
+        None | Some(Sizing::Auto) => Some(0.0),
+        Some(Sizing::Rel(r)) if r.rel.is_zero() => {
+            Some(r.abs.abs.to_pt() + r.abs.em.get() * size)
+        }
+        Some(_) => None,
     }
 }
 

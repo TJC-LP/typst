@@ -1524,19 +1524,41 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_a_shape_in_a_cell_stays_as_drawn() {
+    fn a_table_with_a_shape_in_a_cell_keeps_it_over_the_table() {
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n\
-             #table(columns: 2, [A], rect(width: 10pt, height: 10pt, fill: red))\n",
+             #table(columns: 2, [A], rect(width: 10pt, height: 10pt, fill: rgb(\"#ff0000\")), \
+             image(\"pic.png\", width: 20pt), [B])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        assert_eq!(texts(table), "AB");
+        // The shape and the picture go after the table, over it.
+        let at = slide.find("<a:tbl>").unwrap();
+        let shape = slide.find(r#"<a:srgbClr val="FF0000"/>"#).unwrap();
+        let picture = slide.find("<p:pic>").unwrap();
+        assert!(at < shape && at < picture, "{slide}");
+    }
+
+    #[test]
+    fn a_table_with_a_shape_beside_a_cells_text_stays_as_drawn() {
+        // Text on the shape's line would go under it in the table's cell.
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: 2, [A], [B #box(rect(width: 10pt, height: 10pt, fill: red))])\n",
         );
         let pptx = pptx(&document, &PptxOptions::default()).unwrap();
         assert_eq!(pptx.report.slides[0].tables, 0);
         let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
         assert!(tables(&slide).is_empty() && slide.contains("<a:t>A</a:t>"), "{slide}");
-        assert!(
-            pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table
-                && i.message.contains("a cell holds a shape"))
-        );
+        assert!(pptx.report.issues.iter().any(|i| {
+            i.kind == IssueKind::Table
+                && i.message
+                    .contains("a cell holds a shape or a picture beside its text")
+        }));
     }
 
     #[test]
@@ -1567,33 +1589,294 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_gutters_stays_as_drawn() {
-        // A `PowerPoint` table has no gaps between its cells.
-        for gutter in ["column-gutter: 10pt", "row-gutter: 4pt", "gutter: 1em"] {
+    fn a_table_with_gutters_is_a_table_with_gap_tracks() {
+        // Each gap is a column or row of its own, as wide or tall as typst
+        // left it, with no fill and no lines.
+        for (gutter, columns, rows) in [
+            ("column-gutter: 10pt", vec![50.0, 10.0, 50.0], 2),
+            ("row-gutter: 4pt", vec![50.0, 50.0], 3),
+            ("gutter: 1em", vec![50.0, 11.0, 50.0], 3),
+        ] {
             let document = compile(&format!(
                 "#set page(width: 400pt, height: 300pt)\n\
-                 #table(columns: (50pt, 50pt), {gutter}, fill: red, [A], [B], [C], [D])\n"
+                 #table(columns: (50pt, 50pt), {gutter}, fill: rgb(\"#ff0000\"), [A], [B], [C], [D])\n"
             ));
             let pptx = pptx(&document, &PptxOptions::default()).unwrap();
-            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert_eq!(pptx.report.slides[0].tables, 1, "{gutter}");
+            assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
             let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
-            assert!(tables(&slide).is_empty() && slide.contains("<a:t>D</a:t>"));
-            assert!(
-                pptx.report
-                    .issues
-                    .iter()
-                    .any(|i| i.kind == IssueKind::Table
-                        && i.message.contains("has gutters"))
+            assert!(!slide.contains("<p:sp>"), "{slide}");
+            let table = &tables(&slide)[0];
+            assert_eq!(texts(table), "ABCD", "{gutter}");
+            let widths = tracks(table, "gridCol", "w");
+            assert_eq!(widths.len(), columns.len(), "{gutter}: {widths:?}");
+            for (w, c) in widths.iter().zip(&columns) {
+                assert!((w - c).abs() < 0.01, "{gutter}: {widths:?}");
+            }
+            let heights = tracks(table, "tr", "h");
+            assert_eq!(heights.len(), rows, "{gutter}: {heights:?}");
+            if rows == 3 {
+                let gap = if gutter.contains("1em") { 11.0 } else { 4.0 };
+                assert!((heights[1] - gap).abs() < 0.01, "{gutter}: {heights:?}");
+            }
+            // The cells' fills, none in the gaps; a gap's mark is 1 pt, so
+            // a row of gaps is as thin as typst drew it.
+            assert_eq!(table.matches(r#"<a:srgbClr val="FF0000"/>"#).count(), 4);
+            let gaps = columns.len() * rows - 4;
+            assert_eq!(
+                table.matches(r#"<a:endParaRPr lang="en-US" sz="100""#).count(),
+                gaps
+            );
+            assert_eq!(
+                table
+                    .matches(r#"<a:tcPr marL="0" marR="0" marT="0" marB="0">"#)
+                    .count(),
+                gaps,
+                "{table}"
             );
         }
-        // No gap: a table.
+        // No gap: no gap tracks.
         let document = compile(
             "#set page(width: 400pt, height: 300pt)\n#table(columns: 2, gutter: 0pt, [A], [B])\n",
         );
-        assert_eq!(
-            pptx(&document, &PptxOptions::default()).unwrap().report.slides[0].tables,
-            1
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(tracks(&tables(&slide)[0], "gridCol", "w").len(), 2);
+    }
+
+    #[test]
+    fn a_gap_takes_its_size_from_the_gutter_when_nothing_shows_it() {
+        // No fill and no strokes: the gutter set on the table says how wide
+        // the gap is, and the right-aligned text stays in its own column.
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: (60pt, 60pt), stroke: none, column-gutter: 2em, \
+             row-gutter: (3pt, 6pt), align: right, [A], [B], [C], [D], [E], [F])\n",
         );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        let widths = tracks(table, "gridCol", "w");
+        assert_eq!(widths.len(), 3, "{widths:?}");
+        assert!((widths[1] - 22.0).abs() < 0.01, "{widths:?}");
+        let heights = tracks(table, "tr", "h");
+        assert_eq!(heights.len(), 5, "{heights:?}");
+        assert!((heights[1] - 3.0).abs() < 0.01 && (heights[3] - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_gutter_whose_size_cant_be_read_keeps_the_table_as_drawn() {
+        // A fraction or a ratio, with nothing drawn along it: a cell would
+        // take in the gap, and its right-aligned text would move by it.
+        for gutter in ["1fr", "5%"] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 300pt)\n\
+                 #table(columns: (150pt, 150pt, 150pt), column-gutter: {gutter}, \
+                 stroke: none, align: right, [a], [b], [c])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert!(
+                pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table
+                    && i.message.contains("whose size can't be read")),
+                "{gutter}: {:?}",
+                pptx.report.issues
+            );
+        }
+        // Drawn along, the same gaps can be read: a table.
+        let document = compile(
+            "#set page(width: 960pt, height: 300pt)\n\
+             #table(columns: (150pt, 150pt, 150pt), column-gutter: 1fr, \
+             align: right, [a], [b], [c])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1);
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(tracks(&tables(&slide)[0], "gridCol", "w").len(), 5);
+    }
+
+    #[test]
+    fn a_right_to_left_table_with_gutters_stays_as_drawn() {
+        // Its columns start right to left.
+        for gutter in ["column-gutter: 12pt", "row-gutter: 6pt", "gutter: 5%"] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 300pt)\n#set text(dir: rtl)\n\
+                 #table(columns: (200pt, 150pt, 100pt), {gutter}, \
+                 [one], [two], [three], [four], [five], [six])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{gutter}");
+            assert!(
+                pptx.report.issues.iter().any(|i| i.kind == IssueKind::Table),
+                "{gutter}"
+            );
+            let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+            assert!(slide.contains("<a:t>six</a:t>"), "{gutter}: {slide}");
+        }
+    }
+
+    #[test]
+    fn a_centred_cell_with_a_picture_keeps_its_caption_below_it() {
+        // In the middle of the cell, the caption would go under the
+        // picture: it stays where typst put it, from the cell's top.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), stroke: 1pt, \
+             table.cell(align: horizon + center)[#image(\"pic.png\", height: 40pt) Caption], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let deck = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(deck.report.slides[0].tables, 1);
+        let slide = part(&deck.bytes, "ppt/slides/slide1.xml").unwrap();
+        assert!(slide.contains("<p:pic>"), "{slide}");
+        let table = &tables(&slide)[0];
+        let props = cell_properties(table, "<a:tc>");
+        let props = props.split('>').next().unwrap();
+        assert!(!props.contains("anchor"), "{props}");
+        let top = props.split("marT=\"").nth(1).unwrap().split('"').next().unwrap();
+        let top = top.parse::<f64>().unwrap() / 12700.0;
+        // Below the 40pt picture, in a cell about 150pt tall.
+        assert!(top > 45.0 && top < 100.0, "{props}");
+        // A centred cell with only text is still centred.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), table.cell(align: horizon)[Caption], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let bytes = pptx(&document, &PptxOptions::default()).unwrap().bytes;
+        let slide = part(&bytes, "ppt/slides/slide1.xml").unwrap();
+        let props = cell_properties(&tables(&slide)[0], "<a:tc>");
+        assert!(props.split('>').next().unwrap().contains("anchor=\"ctr\""), "{props}");
+    }
+
+    #[test]
+    fn a_cell_with_text_above_and_below_a_picture_keeps_the_table_as_drawn() {
+        // Written one line after another from the top, the text below the
+        // picture would land on it or under it, whatever the alignment.
+        for cell in [
+            "[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: horizon)[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: bottom)[top text #image(\"pic.png\", height: 30pt) bottom text]",
+            "table.cell(align: horizon)[one #image(\"pic.png\", height: 30pt) two \
+             #image(\"pic.png\", height: 30pt) three]",
+            "[top text #line(length: 100%) bottom text]",
+        ] {
+            let document = compile(&format!(
+                "#set page(width: 960pt, height: 540pt)\n\
+                 #table(columns: (200pt,) * 3, gutter: 6pt, {cell}, \
+                 [#image(\"pic.png\", height: 30pt) below only], \
+                 [above only #image(\"pic.png\", height: 30pt)])\n"
+            ));
+            let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+            assert_eq!(pptx.report.slides[0].tables, 0, "{cell}");
+            assert!(
+                pptx.report.issues.iter().any(|i| {
+                    i.kind == IssueKind::Table
+                        && i.message.contains(
+                            "a cell holds a shape or a picture between its text",
+                        )
+                }),
+                "{cell}: {:?}",
+                pptx.report.issues
+            );
+            let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+            for text in ["top", "bottom", "three"] {
+                if cell.contains(text) {
+                    assert!(slide.contains(text), "{text}: {slide}");
+                }
+            }
+        }
+        // Text on one side of each cell's pictures: a table.
+        let document = compile(
+            "#set page(width: 960pt, height: 540pt)\n\
+             #table(columns: (200pt,) * 2, gutter: 6pt, \
+             [#image(\"pic.png\", height: 30pt) below only], \
+             [above only #image(\"pic.png\", height: 30pt)])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(pptx.report.slides[0].tables, 1, "{:?}", pptx.report.issues);
+    }
+
+    #[test]
+    fn a_bottom_aligned_cell_keeps_its_text_above_its_picture() {
+        // At the cell's bottom, the text would go under the picture: it is
+        // written from the top, where typst put it.
+        let document = compile(
+            "#set page(width: 600pt, height: 400pt)\n\
+             #table(columns: (200pt, 200pt), stroke: 1pt, \
+             table.cell(align: bottom)[Caption #image(\"pic.png\", height: 30pt)], \
+             [Tall #v(120pt) cell])\n",
+        );
+        let deck = pptx(&document, &PptxOptions::default()).unwrap();
+        assert_eq!(deck.report.slides[0].tables, 1, "{:?}", deck.report.issues);
+        let slide = part(&deck.bytes, "ppt/slides/slide1.xml").unwrap();
+        let off_y = |from: usize| -> f64 {
+            let y = slide[from..].split("<a:off ").nth(1).unwrap();
+            let y = y.split("y=\"").nth(1).unwrap().split('"').next().unwrap();
+            y.parse::<f64>().unwrap() / 12700.0
+        };
+        let frame = off_y(slide.find("<p:graphicFrame>").unwrap());
+        let picture = off_y(slide.find("<p:pic>").unwrap());
+        let props = cell_properties(&tables(&slide)[0], "<a:tc>");
+        let props = props.split('>').next().unwrap();
+        assert!(!props.contains("anchor"), "{props}");
+        let top = props.split("marT=\"").nth(1).unwrap().split('"').next().unwrap();
+        let top = top.parse::<f64>().unwrap() / 12700.0;
+        // Low in the cell, its line ending above the picture.
+        assert!(top > 60.0 && frame + top + 11.0 < picture, "{top} {frame} {picture}");
+    }
+
+    #[test]
+    fn cells_span_the_gaps_between_their_columns_and_rows() {
+        let document = compile(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: (50pt, 50pt, 50pt), gutter: 6pt, stroke: 0.5pt + blue, \
+             table.cell(colspan: 2)[Wide], table.cell(rowspan: 2)[Tall], [A], [B], [C])\n",
+        );
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert!(pptx.report.issues.iter().all(|i| i.kind != IssueKind::Table));
+        let slide = part(&pptx.bytes, "ppt/slides/slide1.xml").unwrap();
+        let table = &tables(&slide)[0];
+        assert_eq!(texts(table), "WideTallABC");
+        assert_eq!(tracks(table, "gridCol", "w").len(), 5);
+        assert_eq!(tracks(table, "tr", "h").len(), 5);
+        // The wide cell takes in the gap between its columns, the tall one
+        // the gap between its rows.
+        assert!(table.contains(r#"<a:tc gridSpan="3">"#), "{table}");
+        assert!(table.contains(r#"<a:tc rowSpan="3">"#), "{table}");
+        // Strokes along the cells' edges, none along the gaps' own.
+        let props = cell_properties(table, r#"<a:tc rowSpan="3">"#);
+        assert!(props.contains(r#"<a:lnB w="6350">"#), "{props}");
+    }
+
+    #[test]
+    fn a_gap_table_across_pages_repeats_its_header_and_the_gap_below_it() {
+        let rows = (1..=30)
+            .map(|i| format!("[Row {i}], [{i}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let document = compile(&format!(
+            "#set page(width: 400pt, height: 300pt)\n\
+             #table(columns: 2, row-gutter: 5pt, table.header([*Name*], [*N*]), {rows})\n"
+        ));
+        let pptx = pptx(&document, &PptxOptions::default()).unwrap();
+        assert!(pptx.report.slides.len() >= 2);
+        let mut seen = String::new();
+        for (i, report) in pptx.report.slides.iter().enumerate() {
+            assert_eq!(report.tables, 1);
+            let slide =
+                part(&pptx.bytes, &format!("ppt/slides/slide{}.xml", i + 1)).unwrap();
+            let table = &tables(&slide)[0];
+            assert!(texts(table).starts_with("NameN"), "{table}");
+            // Header, gap, then a body row and a gap each, but for the last.
+            let heights = tracks(table, "tr", "h");
+            assert_eq!(heights.len() % 2, 1, "{heights:?}");
+            assert!((heights[1] - 5.0).abs() < 0.01, "{heights:?}");
+            seen += &texts(table).replace("NameN", "");
+        }
+        let all: String = (1..=30).map(|i| format!("Row {i}{i}")).collect();
+        assert_eq!(seen, all);
     }
 
     #[test]

@@ -92,6 +92,9 @@ pub struct TableCell {
     pub v_merge: bool,
     /// Text insets; `None` keeps OOXML's defaults.
     pub margins: Option<crate::model::CellMargins>,
+    /// A place in a gap between columns or rows: its empty paragraph is
+    /// as small as `PowerPoint` allows.
+    pub gap: bool,
 }
 
 // ---------------------------------------------------------------------------

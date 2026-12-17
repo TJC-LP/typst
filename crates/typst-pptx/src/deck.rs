@@ -919,6 +919,9 @@ fn table_fills(
             Some(_) if text || drawn.contains(name) => {
                 format!("the placeholder {name:?} holds more than its table")
             }
+            Some(_) if table.overlaid => format!(
+                "the table in placeholder {name:?} has pictures or shapes over its cells, which stay where typst drew them"
+            ),
             Some(_) if covered.contains(&index) => format!(
                 "the table in placeholder {name:?} is drawn over something typst drew before it"
             ),
@@ -1011,12 +1014,18 @@ fn table_item(table: &TableRead, index: usize, paras: &[Prepared]) -> DeckItem {
                     top: side(r == cell.row, &cell.borders.top),
                     bottom: side(first || r + 1 == last_row, &cell.borders.bottom),
                 };
+                // A gap row's height is typst's: what a cell spanning it
+                // covers there adds no insets.
+                let covered = k > cell.column || r > cell.row;
+                let thin = covered && table.gap_rows.get(r).copied().unwrap_or(false);
                 *slot = TableCell {
                     fill: cell.fill.map(|(rgb, _)| rgb),
                     fill_alpha: cell.fill.and_then(|(_, alpha)| opacity(alpha)),
                     borders: Some(borders),
                     h_merge: k > cell.column,
                     v_merge: r > cell.row,
+                    margins: thin.then(CellMargins::default),
+                    gap: cell.gap,
                     ..TableCell::default()
                 };
             }

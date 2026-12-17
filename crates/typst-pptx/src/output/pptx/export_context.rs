@@ -769,6 +769,7 @@ fn table_cell_from_model(cell: &ModelTableCell) -> TableCell {
         h_merge: cell.h_merge,
         v_merge: cell.v_merge,
         margins: cell.margins,
+        gap: cell.gap,
     }
 }
 
