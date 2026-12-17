@@ -56,13 +56,17 @@ pub fn plan(
 ) -> Plan {
     let header_rows = header_rows.min(grid.len());
     let plan = match rows_per_slide {
+        // Gaps between rows aren't body rows.
+        Some(n)
+            if (header_rows..grid.len()).filter(|&r| !gap_row(grid, r)).count() <= n =>
+        {
+            Plan::Fits
+        }
         Some(n) => fixed_chunks(grid.len(), header_rows, n),
         None => measured_chunks(heights, header_rows, room),
     };
     match plan {
-        Plan::Split { .. }
-            if (header_rows..grid.len()).any(|r| continues_span(grid, r)) =>
-        {
+        Plan::Split { .. } if (header_rows..grid.len()).any(|r| glued(grid, r)) => {
             span_chunks(grid, heights, header_rows, room, rows_per_slide)
         }
         other => other,
@@ -160,12 +164,12 @@ fn span_chunks(
     let (mut start, mut block, mut used) = (header_rows, header_rows, 0.0);
     while block < grid.len() {
         let mut end = block + 1;
-        while end < grid.len() && continues_span(grid, end) {
+        while end < grid.len() && glued(grid, end) {
             end += 1;
         }
         let h: f64 = heights[block..end].iter().sum();
         let over = match rows_per_slide {
-            Some(n) => end - start > n,
+            Some(n) => (start..end).filter(|&r| !gap_row(grid, r)).count() > n,
             None => used + h > budget,
         };
         if block > start && over {
@@ -187,6 +191,21 @@ fn span_chunks(
 fn continues_span(grid: &[Vec<TableCell>], row: usize) -> bool {
     grid.get(row)
         .is_some_and(|cells| cells.iter().any(|cell| cell.v_merge))
+}
+
+/// Whether a row goes onto the slide of the row above it: it continues a
+/// cell spanning down from there, or it is the gap below that row.
+fn glued(grid: &[Vec<TableCell>], row: usize) -> bool {
+    continues_span(grid, row) || gap_row(grid, row)
+}
+
+/// Whether a row is a gap typst left between rows (a row gutter): its
+/// cells are gaps, or parts of cells spanning it.
+fn gap_row(grid: &[Vec<TableCell>], row: usize) -> bool {
+    grid.get(row).is_some_and(|cells| {
+        cells.iter().any(|cell| cell.gap)
+            && cells.iter().all(|cell| cell.gap || cell.h_merge || cell.v_merge)
+    })
 }
 
 /// The chunks, the last taking every row past [`MAX_SLIDES`].
@@ -330,7 +349,8 @@ fn plan_fill(
 }
 
 /// A copy of a table fill with its header rows and the body rows in
-/// `rows`; its frame as tall as typst laid those rows out.
+/// `rows`, but for a gap below the last of them; its frame as tall as
+/// typst laid those rows out.
 fn chunk(fill: &PlannedPlaceholderFill, rows: &Range<usize>) -> PlannedPlaceholderFill {
     let mut out = fill.clone();
     if let Some(PlaceholderContent::Table {
@@ -341,6 +361,10 @@ fn chunk(fill: &PlannedPlaceholderFill, rows: &Range<usize>) -> PlannedPlacehold
         bounds,
     }) = &fill.content
     {
+        let mut rows = rows.clone();
+        while rows.len() > 1 && gap_row(grid, rows.end - 1) {
+            rows.end -= 1;
+        }
         let header_rows = (*header_rows).min(grid.len());
         let kept: Vec<usize> = (0..header_rows).chain(rows.clone()).collect();
         let heights: Vec<f64> = if row_heights_pt.is_empty() {
@@ -490,6 +514,55 @@ mod tests {
             && i.message.contains("continues on 3 slides")));
     }
 
+    /// A header row, the gap below it, and `rows` body rows at 12 pt with
+    /// a gap between each two: typst's rows with a row gutter.
+    fn gapped(rows: usize) -> (Vec<Vec<TableCell>>, Vec<f64>) {
+        let gap = TableCell { gap: true, ..cell("gap", None) };
+        let mut grid = vec![vec![cell("head", Some(12.0))], vec![gap.clone()]];
+        let mut heights = vec![24.0, 6.0];
+        for r in 0..rows {
+            if r > 0 {
+                grid.push(vec![gap.clone()]);
+                heights.push(6.0);
+            }
+            grid.push(vec![cell(&format!("r{r}"), Some(12.0))]);
+            heights.push(24.0);
+        }
+        (grid, heights)
+    }
+
+    #[test]
+    fn a_gap_between_rows_stays_with_the_row_above_it() {
+        let (grid, heights) = gapped(30);
+        let (slides, _) = run(vec![table_fill(grid, heights, 2)], 0);
+        assert!(slides.len() > 1);
+        let mut body = vec![];
+        for s in &slides {
+            let r = rows(s, 0);
+            // The header and its gap, then a body row; no gap at the end.
+            assert_eq!(r[..3], ["head", "gap", r[2].as_str()]);
+            assert!(r[2].starts_with('r') && r.last().unwrap().starts_with('r'), "{r:?}");
+            body.extend(r.into_iter().skip(2).filter(|t| t != "gap"));
+        }
+        assert_eq!(body, texts(&(0..30).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn rows_per_slide_counts_body_rows_not_gaps() {
+        let (grid, heights) = gapped(6);
+        let mut fill = table_fill(grid.clone(), heights.clone(), 2);
+        fill.rows_per_slide = Some(6);
+        let (slides, issues) = run(vec![fill], 0);
+        assert_eq!(slides.len(), 1);
+        assert!(issues.is_empty(), "{issues:?}");
+        let mut fill = table_fill(grid, heights, 2);
+        fill.rows_per_slide = Some(3);
+        let (slides, _) = run(vec![fill], 0);
+        assert_eq!(slides.len(), 2);
+        assert_eq!(rows(&slides[0], 0), ["head", "gap", "r0", "gap", "r1", "gap", "r2"]);
+        assert_eq!(rows(&slides[1], 0), ["head", "gap", "r3", "gap", "r4", "gap", "r5"]);
+    }
+
     #[test]
     fn header_rows_repeat_on_every_slide() {
         let (slides, _) = run(vec![table_fill(grid(30, Some(12.0)), vec![24.0], 2)], 0);
@@ -539,6 +612,7 @@ mod tests {
             paragraphs: vec![],
             text_style: None,
             rotation_deg: 0.0,
+            link: None,
         };
         let mut issues = vec![];
         let slides = paginate(

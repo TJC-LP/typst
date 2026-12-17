@@ -22,19 +22,20 @@
 //! is left out, and its rectangle is the chart's. So is an EMF or WMF
 //! picture's preview (see [`crate::media`]): its rectangle is the picture's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use typst::foundations::{Content, Packed, Smart};
 use typst::introspection::{Introspector, Location, Tag};
 use typst::layout::{
-    Abs, Angle, Frame, FrameItem, GroupItem, HAlignment, Length, PlaceElem, Point, Rel,
-    Sides, Sizing, TrackSizings, Transform, VAlignment,
+    Abs, Angle, Frame, FrameItem, GroupItem, HAlignment, Length, PageRanges, PlaceElem,
+    Point, Rel, Sides, Sizing, TrackSizings, Transform, VAlignment,
 };
 use typst::math::EquationElem;
 use typst::model::{
-    Destination, EnumElem, LinkElem, LinkTarget, ListElem, Numbering, ParElem, TableCell,
-    TableElem,
+    Destination, EnumElem, LinkElem, LinkMarker, LinkTarget, ListElem, Numbering,
+    ParElem, TableCell, TableElem,
 };
 use typst::pdf::{PdfMarkerTag, PdfMarkerTagKind, TableCellKind};
 use typst::text::{
@@ -142,6 +143,12 @@ pub(crate) struct PageRead {
     /// Pictures of display equations as typst drew them, for readers
     /// without Office Math: where each is, and its PNG.
     pub equation_pictures: Vec<(Rect, Vec<u8>)>,
+    /// What typst links in equations that become `PowerPoint` math or a
+    /// picture (an equation in a link, a link in an equation), which a
+    /// click on the math or the picture can't follow: each area's frame
+    /// order, where it is, and where it goes. The deck lays a see-through
+    /// shape over each that goes there.
+    pub links: Vec<(usize, Rect, Link)>,
     pub issues: Vec<Issue>,
 }
 
@@ -164,9 +171,17 @@ pub(crate) struct TableRead {
     /// Column widths and row heights, in pt.
     pub columns: Vec<f64>,
     pub rows: Vec<f64>,
-    /// How many of its first rows are header rows (`table.header`).
+    /// Which of its rows are gaps typst left between rows (a row gutter).
+    pub gap_rows: Vec<bool>,
+    /// How many of its first rows are header rows (`table.header`), with
+    /// the gap below them.
     pub header_rows: usize,
+    /// Its cells, then a cell for each place in a gap between its columns
+    /// or rows that no cell covers.
     pub cells: Vec<CellRead>,
+    /// Whether its cells draw pictures or shapes, which stay on the page
+    /// over the table, where typst drew them.
+    pub overlaid: bool,
 }
 
 /// One cell of a [`TableRead`]: where it starts in the table's grid, what
@@ -188,6 +203,9 @@ pub(crate) struct CellRead {
     pub v_align: VAlign,
     /// The table's strokes along its edges.
     pub borders: CellBorders,
+    /// Whether it is a place in a gap between columns or rows, which holds
+    /// nothing.
+    pub gap: bool,
 }
 
 /// A labelled placeholder's extent on the page: everything drawn between
@@ -366,6 +384,8 @@ pub(crate) enum Graphic {
         placeholder: Option<String>,
         /// As a shape's.
         rotation: f64,
+        /// What it shows, as text, for a reader that can't see it.
+        alt: Option<String>,
     },
 }
 
@@ -478,15 +498,20 @@ fn unturnable(items: &[(Point, FrameItem)]) -> Option<&'static str> {
     None
 }
 
-/// Reads every page. `templated`: the document carries its template, so
-/// slides go on the layouts their labels name; `leave_art`: the template's
-/// master and layouts have the art the deck template draws, which is left
-/// out.
+/// Reads the pages `exported` selects, or every page. `templated`: the
+/// document carries its template, so slides go on the layouts their labels
+/// name; `leave_art`: the template's master and layouts have the art the
+/// deck template draws, which is left out.
+///
+/// Every page is walked, for what a page takes from the others (a face's
+/// metrics, a tag that opens on one page and closes on another), and only
+/// the selected ones are returned.
 pub(crate) fn read(
     document: &PagedDocument,
     pixel_per_pt: f64,
     templated: bool,
     leave_art: bool,
+    exported: Option<&PageRanges>,
 ) -> Vec<PageRead> {
     let mut walker = Walker {
         pixel_per_pt,
@@ -494,12 +519,62 @@ pub(crate) fn read(
         leave_art: templated && leave_art,
         introspector: Some(document.introspector().clone()),
         page_count: document.pages().len(),
+        exported: exported.cloned(),
+        marker_dests: marker_dests(document.pages()),
         ..Walker::default()
     };
     for (index, page) in document.pages().iter().enumerate() {
         walker.page(index + 1, page);
     }
-    walker.finish()
+    let mut pages = walker.finish();
+    if let Some(ranges) = exported {
+        pages.retain(|page| exports(ranges, page.number));
+    }
+    pages
+}
+
+/// Whether `ranges` select the page with this number.
+fn exports(ranges: &PageRanges, page: usize) -> bool {
+    NonZeroUsize::new(page).is_some_and(|page| ranges.includes_page(page))
+}
+
+/// Where each link marker on `pages` goes. Typst links what it lays out
+/// for one, a reference, an outline entry or a link, by a link item
+/// (`FrameItem::Link`) after it in its frame and before the marker's end
+/// tag; the marker's tag doesn't say where it goes. Each marker goes where
+/// the first link item inside it, and in no marker inside it, goes.
+fn marker_dests(pages: &[Page]) -> HashMap<Location, Destination> {
+    fn walk(
+        frame: &Frame,
+        open: &mut Vec<Location>,
+        dests: &mut HashMap<Location, Destination>,
+    ) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => walk(&group.frame, open, dests),
+                FrameItem::Tag(Tag::Start(elem, _)) if elem.is::<LinkMarker>() => {
+                    open.extend(elem.location());
+                }
+                FrameItem::Tag(Tag::End(location, ..)) => {
+                    if let Some(i) = open.iter().rposition(|l| l == location) {
+                        open.truncate(i);
+                    }
+                }
+                FrameItem::Link(dest, _) => {
+                    if let Some(&marker) = open.last() {
+                        dests.entry(marker).or_insert_with(|| dest.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut dests = HashMap::new();
+    let mut open = vec![];
+    for page in pages {
+        walk(&page.frame, &mut open, &mut dests);
+    }
+    dests
 }
 
 /// What an open tag is, as far as the export cares.
@@ -669,6 +744,9 @@ struct FoundTable {
     placeholder: Option<usize>,
     /// Why it stays as typst drew it, as shapes and text boxes.
     why_not: Option<&'static str>,
+    /// Its gutters, the gaps between its columns and between its rows, as
+    /// set on it.
+    gutters: [Option<TrackSizings>; 2],
 }
 
 /// A cell, as its tag says: the grid layouter tags each cell with the cell
@@ -773,8 +851,13 @@ struct FoundEquation {
     numbered: bool,
     /// The equation as OMML, or why it can't be.
     omml: Result<math::Omml, String>,
-    /// In a link: it stays as its glyphs, even a display equation.
-    linked: bool,
+    /// What typst links of it: each link's location, the page, where it
+    /// goes, and what it draws of the equation in it on that page.
+    links: Vec<(Location, usize, Link, Rect)>,
+    /// For a display equation typst breaks across pages, what it draws
+    /// on each page after its first: each text's or line's frame order,
+    /// extent, and the item where it is.
+    later: BTreeMap<usize, Vec<(usize, Rect, Drawn)>>,
     /// A display equation's own paragraph scope.
     scope: Option<usize>,
     /// Where its runs start in `Walker::runs`.
@@ -821,6 +904,11 @@ struct Walker {
     introspector: Option<Arc<PagedIntrospector>>,
     /// How many pages the document has.
     page_count: usize,
+    /// The pages exported, when not all are: a link to another goes
+    /// nowhere in the deck.
+    exported: Option<PageRanges>,
+    /// Where each link marker goes (see [`marker_dests`]).
+    marker_dests: HashMap<Location, Destination>,
     /// The document carries its template: read layout labels.
     templated: bool,
     /// Its master and layouts have the art the deck template draws: leave it
@@ -851,9 +939,9 @@ struct Walker {
     media: Vec<FoundMedia>,
     /// Direct text boxes, with the page each is on.
     text_boxes: Vec<(usize, DirectBox)>,
-    /// The graphics drawn in a table, by frame order: its part, and whether
-    /// a cell drew it (else the table did: a fill or a stroke).
-    in_table: BTreeMap<usize, (usize, bool)>,
+    /// The graphics drawn in a table, by frame order: its part, and the
+    /// cell that drew it (else the table did: a fill or a stroke).
+    in_table: BTreeMap<usize, (usize, Option<usize>)>,
     equations: Vec<FoundEquation>,
     /// The groups being walked, outermost first.
     groups: Vec<OpenGroup>,
@@ -883,6 +971,7 @@ impl Walker {
             text_boxes: vec![],
             notes: None,
             equation_pictures: vec![],
+            links: vec![],
             issues: vec![],
         };
         // A page fill becomes a rectangle under everything else.
@@ -917,11 +1006,14 @@ impl Walker {
         self.close_scope(scope);
     }
 
-    /// Whether this is the first time `kind` comes up for this element: a
-    /// link, an equation or a rotated paragraph is reported once, not once
-    /// per text item.
+    /// Whether this is the first time `kind` comes up for this element on an
+    /// exported page: a link, an equation or a rotated paragraph is reported
+    /// once, not once per text item. A page left out reports nothing and
+    /// records nothing, so a link that starts on it and goes on to an
+    /// exported page is reported there.
     fn once(&mut self, kind: IssueKind, location: Location) -> bool {
-        self.reported.insert((kind, location.hash()))
+        self.exported.as_ref().is_none_or(|ranges| exports(ranges, self.page))
+            && self.reported.insert((kind, location.hash()))
     }
 
     fn issue(&mut self, kind: IssueKind, message: impl Into<String>) {
@@ -1068,9 +1160,13 @@ impl Walker {
                         let math =
                             text.font.font().info().flags.contains(FontFlags::MATH);
                         let drawn = (item.clone(), *pos, ts);
+                        if self.later_page(e, extent, drawn.clone()) {
+                            continue;
+                        }
                         self.equations[e].texts.push((self.order, extent, math, drawn));
                         let y = pos.transform(ts).y.to_pt();
                         self.equations[e].placed.push((self.groups.clone(), Some(y)));
+                        self.equation_link(e, extent);
                     }
                 }
                 FrameItem::Shape(shape, span) => {
@@ -1182,6 +1278,14 @@ impl Walker {
         } else if let Some(link) = elem.to_packed::<LinkElem>() {
             kind = TagKind::Link;
             link_to = self.link(&link.dest);
+        } else if elem.is::<LinkMarker>() {
+            // What a link, a reference or an outline entry links. A marker
+            // without a link item inside it is left to the link around it,
+            // if any.
+            if let Some(dest) = self.marker_dests.get(&location) {
+                kind = TagKind::Link;
+                link_to = self.dest_link(dest.clone());
+            }
         } else if let Some(eq) = elem.to_packed::<EquationElem>() {
             kind = TagKind::Equation;
             equation = Some(self.equation_start(eq, location, at));
@@ -1226,16 +1330,6 @@ impl Walker {
             if let Some((outer, _)) = self.table_context() {
                 self.tables[outer].why_not.get_or_insert("it holds another table");
             }
-            // Its cells start past the gaps between them: a `PowerPoint`
-            // table has no gaps, and its cells would take them in.
-            let gapped = |gutter: Option<&TrackSizings>| {
-                gutter.is_some_and(|g| {
-                    g.0.iter().any(|s| !matches!(s, Sizing::Rel(r) if r.is_zero()))
-                })
-            };
-            let why_not = (gapped(table.column_gutter.as_option().as_ref())
-                || gapped(table.row_gutter.as_option().as_ref()))
-            .then_some("it has gutters between its columns or rows");
             let placeholder = self.tags.iter().rev().find_map(|t| match t.kind {
                 TagKind::Placeholder(i) => Some(i),
                 _ => None,
@@ -1248,7 +1342,11 @@ impl Walker {
                 frames: None,
                 cells: vec![],
                 placeholder,
-                why_not,
+                why_not: None,
+                gutters: [
+                    table.column_gutter.as_option().clone(),
+                    table.row_gutter.as_option().clone(),
+                ],
             });
         } else if let Some(cell) = elem.to_packed::<TableCell>()
             && let Some((t, _)) = self.table_context()
@@ -1382,10 +1480,18 @@ impl Walker {
             return Some(Link::Url(url.as_str().to_string()));
         }
         let introspector = self.introspector.as_deref()?;
-        let page = match dest.resolve_late(introspector).ok()? {
+        self.dest_link(dest.resolve_late(introspector).ok()?)
+    }
+
+    /// Where a link to `dest` goes: its URL, or the page it is on, if the
+    /// document has that page.
+    fn dest_link(&self, dest: Destination) -> Option<Link> {
+        let page = match dest {
             Destination::Url(url) => return Some(Link::Url(url.as_str().to_string())),
             Destination::Position(position) => position.page,
-            Destination::Location(location) => introspector.page(location)?,
+            Destination::Location(location) => {
+                self.introspector.as_deref()?.page(location)?
+            }
         };
         (page.get() <= self.page_count).then_some(Link::Page(page.get()))
     }
@@ -1422,17 +1528,14 @@ impl Walker {
         let block = eq.block.get(none);
         // Typst numbers only display equations.
         let numbered = block && eq.numbering.get_ref(none).is_some();
-        // An equation in a link stays as its glyphs, which keep the link.
-        let linked = self.tags.iter().any(|t| t.link.is_some());
-        let omml = if linked {
-            Err("it is in a link, which its glyphs keep".to_string())
-        } else {
-            math::convert(eq)
-        };
+        // What typst links of it, in a link or with one inside, keeps the
+        // link: a see-through shape over it goes there (see
+        // `equation_end`).
+        let omml = math::convert(eq);
         // A display equation OMML can't hold becomes a picture (see
         // `equation_end`); one in a line stays as its glyphs.
         if let Err(why) = &omml
-            && (!block || linked)
+            && !block
             && self.once(IssueKind::Math, location)
         {
             let why = why.clone();
@@ -1451,7 +1554,8 @@ impl Walker {
             block,
             numbered,
             omml,
-            linked,
+            links: vec![],
+            later: BTreeMap::new(),
             scope,
             runs: self.runs.len(),
             tag_y: at.y.to_pt(),
@@ -1464,13 +1568,25 @@ impl Walker {
     }
 
     /// The innermost open equation that becomes `PowerPoint` math or a
-    /// picture, while on the page it started on.
+    /// picture, while on the page it started on, or for a display
+    /// equation, on any (see [`Self::equation_pages`]).
     fn in_equation(&self) -> Option<usize> {
         let e = self.tags.iter().rev().find_map(|t| t.equation)?;
         let found = &self.equations[e];
-        ((found.omml.is_ok() || (found.block && !found.linked))
-            && found.page == self.page)
-            .then_some(e)
+        (found.block || (found.omml.is_ok() && found.page == self.page)).then_some(e)
+    }
+
+    /// Whether equation `e` started on another page than this one: what it
+    /// draws here is kept apart (see [`Self::equation_pages`]).
+    fn later_page(&mut self, e: usize, rect: Rect, drawn: Drawn) -> bool {
+        let page = self.page;
+        let found = &mut self.equations[e];
+        if found.page == page {
+            return false;
+        }
+        found.later.entry(page).or_default().push((self.order, rect, drawn));
+        self.equation_link(e, rect);
+        true
     }
 
     /// The group a tag at `at` is in, if any, and whether that group is
@@ -1575,7 +1691,42 @@ impl Walker {
         );
         self.extend_placeholders(bbox);
         let item = FrameItem::Shape(shape.clone(), typst::syntax::Span::detached());
+        if self.later_page(e, bbox, (item.clone(), pos, ts)) {
+            return;
+        }
         self.equations[e].shapes.push((bbox, detached, (item, pos, ts)));
+        self.equation_link(e, bbox);
+    }
+
+    /// Adds what equation `e` draws at `rect` to the area of the link it is
+    /// in, if it is in one: the innermost link, reference or outline entry
+    /// around it, in the equation or outside it.
+    fn equation_link(&mut self, e: usize, rect: Rect) {
+        let Some(tag) = self.tags.iter().rev().find(|t| t.kind == TagKind::Link) else {
+            return;
+        };
+        let Some(link) = &tag.link else { return };
+        let page = self.page;
+        let links = &mut self.equations[e].links;
+        match links
+            .iter_mut()
+            .find(|(location, p, ..)| *location == tag.location && *p == page)
+        {
+            Some((.., area)) => *area = area.union(rect),
+            None => links.push((tag.location, page, link.clone(), rect)),
+        }
+    }
+
+    /// Lays a see-through shape over each area of an equation that typst
+    /// links, on its page, that goes where the link goes: `PowerPoint` math
+    /// holds no click action, and a picture one only as a whole.
+    fn link_areas(&mut self, links: Vec<(Location, usize, Link, Rect)>) {
+        for (_, page, link, rect) in links {
+            let order = self.next_order();
+            if let Some(read) = self.pages.get_mut(&page) {
+                read.links.push((order, rect, link));
+            }
+        }
     }
 
     /// An equation's end: the runs it drew on its page become one run of
@@ -1589,7 +1740,12 @@ impl Walker {
     fn equation_end(&mut self, e: usize, at: Point) {
         let wraps = self.wraps(e, at);
         let found = &mut self.equations[e];
-        if found.omml.is_err() && (!found.block || found.linked) {
+        if found.omml.is_err() && !found.block {
+            return;
+        }
+        let links = std::mem::take(&mut found.links);
+        if !found.later.is_empty() {
+            self.equation_pages(e, links);
             return;
         }
         let omml = found.omml.clone();
@@ -1662,17 +1818,21 @@ impl Walker {
                 }
             }
         }
-        // How much smaller its font sets a script: its math table's, or
-        // typst's default for a font without one.
-        let script_scale = texts
+        // How much smaller its font sets a script, and a script's script:
+        // its math table's, or typst's default for a font without one.
+        let (script_scale, script_script_scale) = texts
             .iter()
             .find_map(|t| match &t.3.0 {
                 FrameItem::Text(item) => {
-                    Some(f64::from(item.font.math().script_percent_scale_down) / 100.0)
+                    let math = item.font.math();
+                    Some((
+                        f64::from(math.script_percent_scale_down) / 100.0,
+                        f64::from(math.script_script_percent_scale_down) / 100.0,
+                    ))
                 }
                 _ => None,
             })
-            .unwrap_or(0.0);
+            .unwrap_or((0.0, 0.0));
         let items: Vec<Drawn> = texts
             .into_iter()
             .map(|t| t.3)
@@ -1696,6 +1856,7 @@ impl Walker {
             }
             Err(why) => {
                 // A display equation OMML can't hold: a picture of it.
+                let alt = drawn_text(&items);
                 let Some(png) = self.render_equation(rect, items) else {
                     self.runs.extend(glyphs.into_iter().chain(rest));
                     self.replay(shapes);
@@ -1712,6 +1873,7 @@ impl Walker {
                         bytes: png,
                         placeholder,
                         rotation: 0.0,
+                        alt: Some(alt),
                     });
                     read.issues.push(Issue::new(
                         page,
@@ -1723,6 +1885,7 @@ impl Walker {
                         ),
                     ));
                 }
+                self.link_areas(links);
                 self.runs.extend(rest);
                 return;
             }
@@ -1747,21 +1910,25 @@ impl Walker {
 
         // Its size: its glyphs' largest; for an equation in a line whose
         // text is all stacked (a fraction), the text's before it, or with
-        // none, its parts' size scaled up from a script's as its font
-        // scales one down.
+        // none, its largest parts' size scaled up from a script's (or, in a
+        // fraction in a fraction, a script's script's) as its font scales
+        // one down.
         let largest = glyphs.iter().map(|r| r.run.style.size).fold(0.0, f64::max);
         let before = self.runs[..from]
             .iter()
             .rev()
             .find(|r| r.scope == first.scope && r.page == page && !r.run.math)
             .map(|r| r.run.style.size);
+        let scale = match omml.depth {
+            0 => 1.0,
+            1 => script_scale,
+            _ => script_script_scale,
+        };
         let mut size = largest;
         if !block && !omml.on_baseline {
             match before {
                 Some(before) => size = size.max(before),
-                None if omml.stacked && script_scale > 0.0 => {
-                    size = largest / script_scale
-                }
+                None if omml.stacked && scale > 0.0 => size = largest / scale,
                 None => {}
             }
         }
@@ -1829,6 +1996,8 @@ impl Walker {
         run.ascent = (y - rect.y).max(0.0) / size;
         run.descent = (rect.bottom() - y).max(0.0) / size;
         run.math = true;
+        // Office Math holds no click action.
+        run.style.link = None;
         run.picture = picture;
         run.omml = Some(MathZone {
             omml: omml.xml,
@@ -1847,6 +2016,85 @@ impl Walker {
         });
         self.runs.push(raw);
         self.runs.extend(rest);
+        self.link_areas(links);
+    }
+
+    /// The end of display equation `e`, which typst broke across pages: a
+    /// picture of its part on each page, as typst drew it there. As math,
+    /// each slide would show all its rows, or the first its whole and the
+    /// others theirs again.
+    fn equation_pages(&mut self, e: usize, links: Vec<(Location, usize, Link, Rect)>) {
+        let found = &mut self.equations[e];
+        let first = found.page;
+        let from = found.runs.min(self.runs.len());
+        // Each page's part: its texts' frame orders, its extent, its items.
+        let mut parts: BTreeMap<usize, (Vec<usize>, Rect, Vec<Drawn>)> = BTreeMap::new();
+        let mut add = |page: usize, order: Option<usize>, rect: Rect, drawn: Drawn| {
+            let part = parts.entry(page).or_insert_with(|| (vec![], rect, vec![]));
+            part.0.extend(order);
+            part.1 = part.1.union(rect);
+            part.2.push(drawn);
+        };
+        for (order, rect, _, drawn) in std::mem::take(&mut found.texts) {
+            add(first, Some(order), rect, drawn);
+        }
+        // Each page's lines, to draw as shapes if its picture fails.
+        let mut lines: BTreeMap<usize, Vec<(Rect, bool, Drawn)>> = BTreeMap::new();
+        for (rect, detached, drawn) in std::mem::take(&mut found.shapes) {
+            lines.entry(first).or_default().push((rect, detached, drawn.clone()));
+            add(first, None, rect, drawn);
+        }
+        for (page, items) in std::mem::take(&mut found.later) {
+            for (order, rect, drawn) in items {
+                let text = matches!(drawn.0, FrameItem::Text(_));
+                if !text {
+                    lines.entry(page).or_default().push((rect, false, drawn.clone()));
+                }
+                add(page, text.then_some(order), rect, drawn);
+            }
+        }
+        let mut drawn = BTreeSet::new();
+        for (&page, (orders, rect, items)) in &parts {
+            let alt = drawn_text(items);
+            let Some(png) = self.render_equation(*rect, items.clone()) else {
+                // Its glyphs stay text on that page, its lines shapes there.
+                let at = std::mem::replace(&mut self.page, page);
+                self.replay(lines.remove(&page).unwrap_or_default());
+                self.page = at;
+                continue;
+            };
+            drawn.extend(orders.iter().copied());
+            let order = orders.iter().copied().min().unwrap_or_else(|| self.next_order());
+            self.mark_in_table(order);
+            let placeholder = self.open_placeholder();
+            if let Some(read) = self.pages.get_mut(&page) {
+                read.graphics.push(Graphic::Picture {
+                    order,
+                    rect: *rect,
+                    ext: "png",
+                    bytes: png,
+                    placeholder,
+                    rotation: 0.0,
+                    alt: Some(alt),
+                });
+            }
+        }
+        if let Some(read) = self.pages.get_mut(&first) {
+            read.issues.push(Issue::new(
+                first,
+                IssueKind::Math,
+                format!(
+                    "an equation typst breaks across {} pages is drawn as a picture of \
+                     its part on each, which PowerPoint can't edit",
+                    parts.len()
+                ),
+            ));
+        }
+        // Its glyphs are in the pictures.
+        let rest: Vec<RawRun> = self.runs.drain(from..).collect();
+        self.runs
+            .extend(rest.into_iter().filter(|r| !drawn.contains(&r.order)));
+        self.link_areas(links);
     }
 
     /// Draws the lines an equation kept aside after all.
@@ -1923,6 +2171,7 @@ impl Walker {
             bytes: std::mem::take(&mut found.bytes),
             placeholder: found.placeholder.take(),
             rotation: 0.0,
+            alt: None,
         });
         match (picture, self.pages.get_mut(&page)) {
             (Some(picture), Some(read)) => read.graphics.push(picture),
@@ -1961,6 +2210,7 @@ impl Walker {
             cells: vec![],
             placeholder: found.placeholder,
             why_not: found.why_not,
+            gutters: found.gutters.clone(),
         });
         self.tags[i].kind = TagKind::Table(part);
         Some((part, None))
@@ -1970,7 +2220,7 @@ impl Walker {
     /// own, or something a cell holds.
     fn mark_in_table(&mut self, order: usize) {
         if let Some((t, cell)) = self.table_context() {
-            self.in_table.insert(order, (t, cell.is_some()));
+            self.in_table.insert(order, (t, cell));
         }
     }
 
@@ -2149,6 +2399,18 @@ impl Walker {
                 IssueKind::Link,
                 format!(
                     "{:?} links to a place in the document no page shows; the deck keeps the text without the link",
+                    clip_text(&text.text)
+                ),
+            );
+        }
+        if let Some((Some(Link::Page(page)), location)) = marks.link
+            && self.exported.as_ref().is_some_and(|ranges| !exports(ranges, page))
+            && self.once(IssueKind::Link, location)
+        {
+            self.issue(
+                IssueKind::Link,
+                format!(
+                    "{:?} links to page {page}, which isn't exported; the deck keeps the text without the link",
                     clip_text(&text.text)
                 ),
             );
@@ -2692,6 +2954,7 @@ impl Walker {
                         bytes,
                         placeholder,
                         rotation,
+                        alt: None,
                     });
                 }
             }
@@ -2779,6 +3042,7 @@ impl Walker {
                         bytes: png,
                         placeholder,
                         rotation,
+                        alt: None,
                     });
                 }
             }
@@ -2821,9 +3085,10 @@ impl Walker {
             }
         }
 
-        // Tables: each part whose cells hold only text becomes a PowerPoint
-        // table, read off its cells and the strokes typst drew; the fills
-        // and strokes it drew go. Others stay as typst drew them.
+        // Tables: each part whose cells hold text, and pictures and shapes
+        // apart from it, becomes a PowerPoint table, read off its cells and
+        // the strokes typst drew; the fills and strokes it drew go, the
+        // pictures and shapes stay over it. Others stay as typst drew them.
         let mut tables: BTreeMap<usize, (usize, Vec<Rect>)> = BTreeMap::new();
         for t in 0..self.tables.len() {
             if let Some((index, contents)) = self.table(t) {
@@ -3151,9 +3416,45 @@ impl Walker {
         }
         let page = self.tables[t].page;
         let in_table = &self.in_table;
-        let mine = |g: &Graphic, cell: bool| in_table.get(&g.order()) == Some(&(t, cell));
+        let mine = |g: &Graphic, cell: bool| {
+            in_table
+                .get(&g.order())
+                .is_some_and(|&(part, c)| part == t && c.is_some() == cell)
+        };
         let graphics = &self.pages.get(&page)?.graphics;
-        let in_cell = graphics.iter().any(|g| mine(g, true));
+        // What a cell draws (a picture, a shape) goes over the table where
+        // typst drew it, and the cell's text is written from where typst
+        // put its first line. Text in the same lines as a picture would go
+        // under it, or where the picture was, in the table's cell; and text
+        // both above and below one would be written one line after another,
+        // on or under it. Either keeps the table as typst drew it.
+        let runs = &self.runs;
+        // The top and bottom of each line of text in cell `c`.
+        let text_of = |c: usize| {
+            runs.iter().filter(move |raw| raw.cell == Some((t, c))).map(|raw| {
+                let size = raw.run.style.size;
+                (raw.y - raw.run.ascent * size, raw.y + raw.run.descent * size)
+            })
+        };
+        let in_cell: Vec<&Graphic> = graphics.iter().filter(|g| mine(g, true)).collect();
+        let overlaid = !in_cell.is_empty();
+        // The cells that draw something over the table, with the top and
+        // bottom of what they draw.
+        let mut drawing: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+        let mut beside_text = false;
+        for g in &in_cell {
+            let Some(&(_, Some(c))) = in_table.get(&g.order()) else { continue };
+            let rect = g.rect();
+            beside_text |= text_of(c)
+                .any(|(top, bottom)| bottom.min(rect.bottom()) - top.max(rect.y) > 0.5);
+            let span = drawing.entry(c).or_insert((rect.y, rect.bottom()));
+            *span = (span.0.min(rect.y), span.1.max(rect.bottom()));
+        }
+        // A cell whose text isn't all above or all below what it draws.
+        let between_text = drawing.iter().any(|(&c, &(top, bottom))| {
+            !text_of(c).all(|(_, b)| b <= top + 0.5)
+                && !text_of(c).all(|(t, _)| t >= bottom - 0.5)
+        });
         // The strokes along each cell's edges.
         let lines: Vec<(Rect, &Outline)> = graphics
             .iter()
@@ -3188,31 +3489,61 @@ impl Walker {
                 .reduce(f64::max)
         };
         let drawn = (ends(true), ends(false));
+        // Where each of its fills and strokes ends, right and bottom: a
+        // fill's edge, a stroke's line (not its ends). A gap between its
+        // columns or rows starts there.
+        let mut edges = [vec![], vec![]];
+        for g in graphics.iter().filter(|g| mine(g, false)) {
+            match g {
+                Graphic::Shape { kind: ShapeKind::Line, rect, stroke, .. } => {
+                    let half = stroke.as_ref().map_or(0.0, |s| s.width / 2.0);
+                    if rect.w < 0.01 {
+                        edges[0].push(rect.x);
+                        edges[1].push(rect.bottom() - half);
+                    } else if rect.h < 0.01 {
+                        edges[0].push(rect.right() - half);
+                        edges[1].push(rect.y);
+                    }
+                }
+                Graphic::Shape { kind: ShapeKind::Rect, fill: Some(_), rect, .. } => {
+                    edges[0].push(rect.right());
+                    edges[1].push(rect.bottom());
+                }
+                _ => {}
+            }
+        }
         let found = &self.tables[t];
         let mut why_not = found.why_not;
-        if in_cell {
-            why_not = Some("a cell holds a shape or a picture");
+        if beside_text {
+            why_not = Some("a cell holds a shape or a picture beside its text");
+        } else if between_text {
+            why_not = Some("a cell holds a shape or a picture between its text");
         }
         let frames = found.frames;
         let drawn = (
             drawn.0.into_iter().chain(frames.map(Rect::right)).reduce(f64::max),
             drawn.1.into_iter().chain(frames.map(Rect::bottom)).reduce(f64::max),
         );
-        let grid = why_not.is_none().then(|| Grid::new(found, drawn)).flatten();
-        let Some(grid) = grid else {
-            let why = why_not.unwrap_or("its cells aren't in rows and columns");
-            self.issue_on(
-                page,
-                IssueKind::Table,
-                format!("a table stays as typst drew it: {why}"),
-            );
-            return None;
+        let grid = match why_not {
+            Some(why) => Err(why),
+            None => Grid::new(found, drawn, &edges),
+        };
+        let grid = match grid {
+            Ok(grid) => grid,
+            Err(why) => {
+                self.issue_on(
+                    page,
+                    IssueKind::Table,
+                    format!("a table stays as typst drew it: {why}"),
+                );
+                return None;
+            }
         };
 
         let mut cells = vec![];
         let mut contents = vec![];
         let mut fill_issues = vec![];
-        for (cell, rect) in found.cells.iter().zip(&grid.rects) {
+        for (c, (cell, rect)) in found.cells.iter().zip(&grid.rects).enumerate() {
             let size = cell.text_size.unwrap_or(11.0);
             let side = |v: &Option<Rel<Length>>, of: f64| {
                 v.as_ref().map_or(0.0, |r| {
@@ -3234,11 +3565,12 @@ impl Walker {
             if let Some(why) = cell.fill_issue {
                 fill_issues.push(why);
             }
+            let [row, rowspan, column, colspan] = grid.cells[cells.len()];
             cells.push(CellRead {
-                row: grid.cells[cells.len()].0,
-                column: cell.column,
-                rowspan: grid.cells[cells.len()].1,
-                colspan: cell.colspan,
+                row,
+                column,
+                rowspan,
+                colspan,
                 rect: *rect,
                 inset,
                 fill: cell.fill,
@@ -3247,27 +3579,52 @@ impl Walker {
                     Some(HAlignment::Right | HAlignment::End) => Some(ParaAlign::Right),
                     _ => None,
                 },
+                // A cell that draws a picture or a shape above or below its
+                // text keeps its text where typst put it, from the top: in
+                // the middle or at the bottom of the cell, it could go under
+                // the picture.
                 v_align: match cell.align.1 {
+                    _ if drawing.contains_key(&c) => VAlign::Top,
                     Some(VAlignment::Horizon) => VAlign::Middle,
                     Some(VAlignment::Bottom) => VAlign::Bottom,
                     _ => VAlign::Top,
                 },
                 borders: borders(*rect, &lines),
+                gap: false,
             });
         }
+        // The gaps between columns and rows: empty, with the strokes typst
+        // drew along them.
+        for &(row, column, rect) in &grid.gap_cells {
+            cells.push(CellRead {
+                row,
+                column,
+                rowspan: 1,
+                colspan: 1,
+                rect,
+                inset: [0.0; 4],
+                fill: None,
+                align: None,
+                v_align: VAlign::Top,
+                borders: borders(rect, &lines),
+                gap: true,
+            });
+        }
+        let [_, gap_rows] = grid.gaps;
         let table = TableRead {
             order: found.order,
             rect: grid.rect,
             placeholder: found.placeholder.map(|p| self.placeholders[p].name.clone()),
             columns: grid.columns,
             rows: grid.rows,
+            gap_rows,
             header_rows: grid.header_rows,
             cells,
+            overlaid,
         };
         let in_table = &self.in_table;
         let read = self.pages.get_mut(&page)?;
-        read.graphics
-            .retain(|g| in_table.get(&g.order()) != Some(&(t, false)));
+        read.graphics.retain(|g| in_table.get(&g.order()) != Some(&(t, None)));
         for why in fill_issues {
             read.issues.push(Issue::new(
                 page,
@@ -3336,32 +3693,46 @@ impl Walker {
 }
 
 /// A table part's grid, as typst laid it out: column widths and row
-/// heights from where its cells start, and each cell's rectangle, row and
-/// rowspan in the part's own rows (a part on a later page starts with the
-/// rows it repeats).
+/// heights from where its cells start, and each cell's rectangle and place
+/// in the part's own rows (a part on a later page starts with the rows it
+/// repeats). A gap typst left between two columns or rows (a gutter) is a
+/// column or row of its own, which no cell starts in: a `PowerPoint` table
+/// has no gaps, and its cells would take them in.
 struct Grid {
     rect: Rect,
     columns: Vec<f64>,
     rows: Vec<f64>,
+    /// Which of its columns and rows are gaps.
+    gaps: [Vec<bool>; 2],
     header_rows: usize,
     rects: Vec<Rect>,
-    /// Per cell: its row and rowspan in the part's rows.
-    cells: Vec<(usize, usize)>,
+    /// Per cell: its row, rowspan, column and colspan in the grid's rows
+    /// and columns, the gaps it spans included.
+    cells: Vec<[usize; 4]>,
+    /// Where a gap's column or row has no cell over it: its row, column
+    /// and rectangle.
+    gap_cells: Vec<(usize, usize, Rect)>,
 }
 
 impl Grid {
     /// `drawn`: where what the table drew outside its cells (its frames,
-    /// fills and strokes) ends, right and bottom.
-    fn new(found: &FoundTable, drawn: (Option<f64>, Option<f64>)) -> Option<Self> {
+    /// fills and strokes) ends, right and bottom. `edges`: where each of
+    /// its fills and strokes ends, right and bottom (see [`gap_start`]).
+    fn new(
+        found: &FoundTable,
+        drawn: (Option<f64>, Option<f64>),
+        edges: &[Vec<f64>; 2],
+    ) -> Result<Self, &'static str> {
+        const NO_GRID: &str = "its cells aren't in rows and columns";
         let cells = &found.cells;
-        let n = cells.iter().map(|c| c.column + c.colspan).max()?;
+        let n = cells.iter().map(|c| c.column + c.colspan).max().ok_or(NO_GRID)?;
         // Its rows here, in order: those a cell starts in.
         let rows: BTreeSet<usize> = cells.iter().map(|c| c.row).collect();
         let rows: Vec<usize> = rows.into_iter().collect();
         let mut tops = vec![f64::INFINITY; rows.len()];
         let mut lefts = vec![None::<f64>; n + 1];
         for c in cells {
-            let r = rows.binary_search(&c.row).ok()?;
+            let r = rows.binary_search(&c.row).map_err(|_| NO_GRID)?;
             tops[r] = tops[r].min(c.y);
             let left = lefts[c.column].get_or_insert(c.x);
             *left = left.min(c.x);
@@ -3378,7 +3749,7 @@ impl Grid {
         // At the bottom, what it drew below its last row's top is that
         // row's edge: its text ends at its last baseline (typst's default
         // bottom edge), above the descent counted here.
-        let last = *rows.last()?;
+        let last = *rows.last().ok_or(NO_GRID)?;
         let text_bottom = cells
             .iter()
             .filter(|c| c.row + c.rowspan > last)
@@ -3389,6 +3760,7 @@ impl Grid {
             drawn => drawn.map_or(text_bottom, |d| d.max(text_bottom)),
         };
         let left = cells.iter().map(|c| c.x).fold(f64::INFINITY, f64::min);
+        let known = lefts.iter().map(Option::is_some).collect::<Vec<_>>();
         lefts[0] = Some(left);
         lefts[n] = Some(right);
         // A column no cell starts in shares the room before the next
@@ -3397,34 +3769,119 @@ impl Grid {
         let mut last = 0;
         for i in 1..=n {
             if let Some(x) = lefts[i] {
-                let from = lefts[last]?;
+                let from = lefts[last].ok_or(NO_GRID)?;
                 for (k, bound) in bounds.iter_mut().enumerate().take(i + 1).skip(last) {
                     *bound = from + (x - from) * (k - last) as f64 / (i - last) as f64;
                 }
                 last = i;
             }
         }
-        let columns: Vec<f64> = bounds.windows(2).map(|w| w[1] - w[0]).collect();
         let mut row_bounds = tops.clone();
         row_bounds.push(bottom);
-        let heights: Vec<f64> = row_bounds.windows(2).map(|w| w[1] - w[0]).collect();
-        if columns.iter().chain(&heights).any(|&v| v.is_nan() || v <= 0.1) {
-            return None;
+        // Its columns and rows start one after the other, left to right and
+        // top to bottom (not so in a right-to-left table, whose first
+        // column is on the right).
+        let increasing = |starts: &[f64]| starts.windows(2).all(|w| w[0] + 0.1 < w[1]);
+        if !increasing(&bounds) || !increasing(&row_bounds) {
+            return Err(NO_GRID);
         }
+
+        // Where each column and row ends: before the gap to the next one,
+        // where typst left one. A gap shows where something the table drew
+        // ends before the next one starts; where nothing does, the gutter
+        // set on the table says how wide it is, when that is a length. A
+        // gutter of a fraction or a ratio, with nothing drawn along it,
+        // can't be read: the cell before it would take it in, and its text,
+        // aligned right or centred, would move by it.
+        let size = cells.iter().find_map(|c| c.text_size).unwrap_or(11.0);
+        let ends = |starts: &[f64],
+                    edges: &[f64],
+                    axis: usize,
+                    track: &dyn Fn(usize) -> usize,
+                    known: &dyn Fn(usize) -> bool| {
+            (0..starts.len() - 1)
+                .map(|i| {
+                    let next = starts[i + 1];
+                    // Between columns no cell starts in, there is nothing
+                    // to tell a gap by.
+                    if i + 2 == starts.len() || !known(i) {
+                        return Ok(next);
+                    }
+                    let gutter = found.gutters[axis].as_ref();
+                    let end = gap_start(edges, starts[i], next)
+                        .or_else(|| {
+                            fixed_gutter(gutter, track(i), size).map(|g| next - g)
+                        })
+                        .ok_or(
+                            "it has gutters between its columns or rows whose size \
+                             can't be read",
+                        )?;
+                    Ok(end.max(starts[i]).min(next))
+                })
+                .collect::<Result<Vec<f64>, &'static str>>()
+        };
+        let column_ends =
+            ends(&bounds, &edges[0], 0, &|i| i, &|i| known[i] && known[i + 1])?;
+        let row_ends = ends(&row_bounds, &edges[1], 1, &|r| rows[r], &|_| true)?;
+
+        // The grid's tracks, gaps included: each one's start and size, and
+        // where each column and row of the table's is among them.
+        let tracks = |starts: &[f64], ends: &[f64]| {
+            let mut out = vec![];
+            let mut at = vec![];
+            for (i, &end) in ends.iter().enumerate() {
+                at.push(out.len());
+                out.push((starts[i], end - starts[i], false));
+                let gap = starts[i + 1] - end;
+                if gap > 0.1 {
+                    out.push((end, gap, true));
+                }
+            }
+            (out, at)
+        };
+        let (columns, column_at) = tracks(&bounds, &column_ends);
+        let (heights, row_at) = tracks(&row_bounds, &row_ends);
+        if columns.iter().chain(&heights).any(|t| t.1.is_nan() || t.1 <= 0.1) {
+            return Err(NO_GRID);
+        }
+
         let mut rects = vec![];
         let mut spans = vec![];
+        let mut covered = BTreeSet::new();
         for c in cells {
-            let r = rows.binary_search(&c.row).ok()?;
+            let r = rows.binary_search(&c.row).map_err(|_| NO_GRID)?;
             let span =
                 rows[r..].iter().take_while(|&&row| row < c.row + c.rowspan).count();
+            let (last_row, last_column) = (r + span - 1, c.column + c.colspan - 1);
             rects.push(Rect::new(
                 bounds[c.column],
                 row_bounds[r],
-                bounds[c.column + c.colspan] - bounds[c.column],
-                row_bounds[r + span] - row_bounds[r],
+                column_ends[last_column] - bounds[c.column],
+                row_ends[last_row] - row_bounds[r],
             ));
-            spans.push((r, span));
+            let cell = [
+                row_at[r],
+                row_at[last_row] + 1 - row_at[r],
+                column_at[c.column],
+                column_at[last_column] + 1 - column_at[c.column],
+            ];
+            for row in cell[0]..cell[0] + cell[1] {
+                for column in cell[2]..cell[2] + cell[3] {
+                    covered.insert((row, column));
+                }
+            }
+            spans.push((r, cell));
         }
+        let mut gap_cells = vec![];
+        for (row, &(y, h, row_gap)) in heights.iter().enumerate() {
+            for (column, &(x, w, column_gap)) in columns.iter().enumerate() {
+                if (row_gap || column_gap) && !covered.contains(&(row, column)) {
+                    gap_cells.push((row, column, Rect::new(x, y, w, h)));
+                }
+            }
+        }
+        // Its header rows, and the gap below them, which typst repeats
+        // with them.
         let header_rows = (0..rows.len())
             .take_while(|&r| {
                 cells
@@ -3434,19 +3891,58 @@ impl Grid {
                     .all(|(c, _)| c.header)
             })
             .count();
-        Some(Self {
+        let header_rows = match header_rows {
+            0 => 0,
+            h => row_at.get(h).copied().unwrap_or(heights.len()),
+        };
+        Ok(Self {
             rect: Rect::new(
                 bounds[0],
                 row_bounds[0],
                 bounds[n] - bounds[0],
                 bottom - row_bounds[0],
             ),
-            columns,
-            rows: heights,
+            gaps: [
+                columns.iter().map(|t| t.2).collect(),
+                heights.iter().map(|t| t.2).collect(),
+            ],
+            columns: columns.iter().map(|t| t.1).collect(),
+            rows: heights.iter().map(|t| t.1).collect(),
             header_rows,
             rects,
-            cells: spans,
+            cells: spans.into_iter().map(|s| s.1).collect(),
+            gap_cells,
         })
+    }
+}
+
+/// Where a gap between a column or row starting at `from` and the next,
+/// starting at `to`, starts: where the last of the table's fills and
+/// strokes that end between them (`edges`) ends. `None` when none does,
+/// or the gap is too thin to tell.
+fn gap_start(edges: &[f64], from: f64, to: f64) -> Option<f64> {
+    edges
+        .iter()
+        .copied()
+        .filter(|&e| e > from + 0.1 && e < to - 0.1)
+        .reduce(f64::max)
+}
+
+/// The size of a table's `n`th gutter, in pt, where its sizing fixes one:
+/// none, `auto` (a gutter holds nothing to size it by) or a length (an em
+/// at the text's `size`); the last of its tracks repeats, as typst repeats
+/// it. `None` for a size relative to the room the table has, or a fraction
+/// of what is left of it.
+fn fixed_gutter(gutter: Option<&TrackSizings>, n: usize, size: f64) -> Option<f64> {
+    let Some(tracks) = gutter.map(|g| &g.0) else {
+        return Some(0.0);
+    };
+    match tracks.get(n).or(tracks.last()) {
+        None | Some(Sizing::Auto) => Some(0.0),
+        Some(Sizing::Rel(r)) if r.rel.is_zero() => {
+            Some(r.abs.abs.to_pt() + r.abs.em.get() * size)
+        }
+        Some(_) => None,
     }
 }
 
@@ -3787,6 +4283,23 @@ fn drawn_otherwise(
          the equation's"
             .to_string()
     })
+}
+
+/// The text in `items`, in the order typst drew it, for a picture of them:
+/// each row (text on a baseline a line or more from the last) apart.
+fn drawn_text(items: &[Drawn]) -> String {
+    let mut out = String::new();
+    let mut last: Option<f64> = None;
+    for (item, pos, ts) in items {
+        let FrameItem::Text(text) = item else { continue };
+        let y = pos.transform(*ts).y.to_pt();
+        if last.is_some_and(|last| (y - last).abs() > 0.9 * text.size.to_pt()) {
+            out.push(' ');
+        }
+        out.push_str(&text.text);
+        last = Some(y);
+    }
+    out
 }
 
 /// A numbered display equation's number, among the text it draws (each

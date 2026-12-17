@@ -511,6 +511,11 @@ pub struct TableCell {
     /// OOXML's defaults (0.1 in left and right, 0.05 in top and bottom).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margins: Option<CellMargins>,
+    /// A place in a gap typst left between columns or rows (a gutter): it
+    /// holds nothing, and its empty paragraph is as small as `PowerPoint`
+    /// allows, so a row of gaps is as thin as typst drew it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gap: bool,
 }
 
 /// A table cell's text insets in points.
